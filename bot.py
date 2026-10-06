@@ -248,7 +248,7 @@ async def ask_grade(m: Message):
 # ---------- пользователь ----------
 @router.message(CommandStart())
 async def start(m: Message):
-    await m.answer("👋 Привет! Я показываю расписание школы №34 и сообщаю, когда оно меняется.",
+    await m.answer("👋 Привет! Я показываю расписание школы №34 и сообщаю, когда оно меняется. Наш канал https://t.me/school34b просим подписаться что бы знать все новости.",
                    reply_markup=main_kb(m.from_user))
     cls = S.users.get(m.from_user.id)
     if cls:
