@@ -4,6 +4,8 @@ import html as html_lib
 import io
 import json
 import re
+from functools import lru_cache
+from datetime import date as _date
 
 from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont
@@ -19,6 +21,41 @@ def norm_class(text: str):
     if not m:
         return None
     return f"{m.group(1)}{m.group(2)}" + (f" {m.group(3)}" if m.group(3) else "")
+
+
+_MONTHS = [("янв", 1), ("фев", 2), ("мар", 3), ("апр", 4), ("мая", 5), ("май", 5), ("июн", 6),
+           ("июл", 7), ("авг", 8), ("сен", 9), ("окт", 10), ("ноя", 11), ("дек", 12)]
+
+
+def parse_date(text: str, ref: _date):
+    """'Расписание уроков на 8 октября' / 'на 08.10.2026' -> date. Не нашли -> None.
+    Если года нет — берём ближайший к ref."""
+    t = (text or "").lower()
+    day = month = year = None
+    m = re.search(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?", t)
+    if m:
+        day, month = int(m.group(1)), int(m.group(2))
+        year = int(m.group(3)) if m.group(3) else None
+    else:
+        m = re.search(r"(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?", t)
+        if m:
+            day = int(m.group(1))
+            month = next((n for p, n in _MONTHS if m.group(2).startswith(p)), None)
+            year = int(m.group(3)) if m.group(3) else None
+    if not day or not month:
+        return None
+    if year is not None and year < 100:
+        year += 2000
+    cands = [year] if year else [ref.year - 1, ref.year, ref.year + 1]
+    best = None
+    for y in cands:
+        try:
+            d = _date(y, month, day)
+        except ValueError:
+            continue
+        if best is None or abs((d - ref).days) < abs((best - ref).days):
+            best = d
+    return best
 
 
 def grade_of(cls: str) -> int:
@@ -166,6 +203,7 @@ def format_all(date: str, classes: dict, limit: int = 3800) -> list:
     return chunks
 
 
+@lru_cache(maxsize=None)
 def _font(size):
     for name in ("DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "arial.ttf"):
         try:
@@ -177,7 +215,7 @@ def _font(size):
 
 def render_image(cls: str, date: str, lessons: list) -> bytes:
     """Картинка-«скрин» столбца класса."""
-    rows = _rows(lessons) or [("", "", "Занятий нет")]
+    rows = [("+" if n == "➕" else n, t, s) for n, t, s in _rows(lessons)] or [("", "", "Занятий нет")]
     W, row_h, head_h = 900, 64, 130
     H = head_h + row_h * len(rows) + 20
     img = Image.new("RGB", (W, H), "white")
@@ -186,12 +224,21 @@ def render_image(cls: str, date: str, lessons: list) -> bytes:
     d.text((24, 18), date, font=_font(26), fill="white")
     d.text((24, 60), f"Класс {cls}", font=_font(36), fill="white")
     f = _font(28)
+
+    def fit(text, font, width):
+        """Обрезает текст с «…», чтобы он влез в картинку."""
+        if d.textlength(text, font=font) <= width:
+            return text
+        while text and d.textlength(text + "…", font=font) > width:
+            text = text[:-1]
+        return text + "…"
+
     for i, (n, t, s) in enumerate(rows):
         y = head_h + i * row_h
         d.rectangle([0, y, W, y + row_h], fill="#f1f5fb" if i % 2 == 0 else "white")
         d.text((24, y + 16), n, font=f, fill="#2b5797")
         d.text((80, y + 16), t, font=_font(22), fill="#777777")
-        d.text((200, y + 16), s, font=f, fill="#111111")
+        d.text((200, y + 16), fit(s, f, W - 200 - 20), font=f, fill="#111111")
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
