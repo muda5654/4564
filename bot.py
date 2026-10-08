@@ -1,9 +1,10 @@
 import asyncio
+import hashlib
 import html
 import io
-import json
 import logging
 import os
+import tempfile
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -11,14 +12,15 @@ from pathlib import Path
 
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, CallbackQuery, InputMediaPhoto, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from aiohttp import web
 
+import db
 from schedule import (class_hash, format_all, format_text, grade_of,
-                      load_file_schedule, norm_class, parse_site, render_image, visible)
+                      load_file_schedule, norm_class, parse_date, parse_site, render_image, visible)
 
 try:
     from dotenv import load_dotenv
@@ -28,13 +30,16 @@ except ImportError:
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
-ADMIN_USERNAME = os.environ["ADMIN_USERNAME"].lstrip("@").lower()
 URL = os.getenv("SCHEDULE_URL",
                 "https://school34-ku.ru/raspisanie-urokov-grafik-konsultatsij/godovoj-kalendarnyj-uchebnyj-grafik-2")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))  # секунды (5 минут)
+BACKUP_HOURS = float(os.getenv("BACKUP_HOURS", "24"))     # как часто слать копию БД админу (0 — выключить)
+MAX_DB_SIZE = 20 * 1024 * 1024                            # лимит Telegram на скачивание файла ботом
 TEST_FILE = Path(__file__).with_name("test_schedule.json")
 
-BTN_SCHEDULE, BTN_IMAGE, BTN_CHANGE, BTN_ADMIN = "📝 Расписание", "🖼 Картинкой", "🔄 Сменить класс", "⚙️ Админ-панель"
+BTN_SCHEDULE, BTN_IMAGE, BTN_ADMIN = "📝 Расписание", "🖼 Картинкой", "🛠 Админ-панель"
+BTN_SETTINGS = "⚙️ Настройки"
+BTN_CHANGE = "🔄 Сменить класс"  # старая кнопка (у кого клавиатура ещё не обновилась)
 BTN_BELLS = "🔔 Расписание звонков"
 BTN_LEFT = "⏰ До звонка"
 
@@ -55,8 +60,8 @@ BELLS_WEEKDAY = [("8.30", "9.15"), ("9.25", "10.10"), ("10.25", "11.10"), ("11.2
 BELLS_SAT = [("8.30", "9.15"), ("9.20", "10.05"), ("10.10", "10.55"), ("11.10", "11.55"), ("12.00", "12.45"),
              ("12.50", "13.35")]
 
-# Звонки по умолчанию (с фото в школе). Админ может заменить текстом или фото из админ-панели.
-DEFAULT_BELLS = """🔔 Расписание звонков (пн–пт)
+# Расписание звонков (кнопка «Расписание звонков» у пользователей)
+BELLS_TEXT = """🔔 Расписание звонков (пн–пт)
 1. 8.30 – 9.15 (перемена 10 мин)
 2. 9.25 – 10.10 (перемена 15 мин)
 3. 10.25 – 11.10 (перемена 15 мин)
@@ -89,21 +94,114 @@ log = logging.getLogger("school_bot")
 router = Router()
 
 
-class S:  # всё хранится только в памяти
+class S:  # рабочая копия в памяти; всё важное дублируется в SQLite (db.py) и грузится при старте
     site = {"date": "", "classes": {}}
-    file = None            # расписание из файла/фото админа
-    bells_text = None      # свой текст звонков (None = по умолчанию)
-    bells_photos = []      # file_id фото со звонками
-    awaiting = None        # что админ сейчас загружает: bells_text | bells_photo
+    file = None            # расписание из файла админа
     mode = "site"          # "site" | "file"
     maintenance = False    # тех. работы
     users = {}             # user_id -> класс
+    prefs = {}             # user_id -> {"notify": 0/1, "notify_img": 0/1}
     seen = {}              # user_id -> хэш расписания, которое он уже получил
     known = {}             # user_id -> {"first": ts, "last": ts} (без админа)
-    stats = Counter()      # text, image, notified, recognized, blocked
+    archive = {}           # 'YYYY-MM-DD' -> расписание на этот день (хранится 2 недели)
+    stats = Counter()      # text, image, notified, blocked, ...
     started = time.time()
     last_check = None
     last_error = None
+    ui_messages = {}          # user_id -> set(message_id)
+
+
+def load_state():
+    """Поднимает всё сохранённое после перезапуска."""
+    db.init()
+    reload_state()
+
+
+def reload_state():
+    """Перечитывает рабочую копию в памяти из БД (при старте и после загрузки БД админом)."""
+    S.users, S.seen, S.known, S.prefs = db.load_users()
+    S.stats = Counter(db.load_stats())
+    S.mode = db.kv_get("mode", "site")
+    S.maintenance = db.kv_get("maintenance", False)
+    S.file = db.kv_get("file")
+    S.site = db.kv_get("site", S.site)
+    S.archive = db.kv_get("archive", {})
+    S.ui_messages = {int(k[3:]): set(v) for k, v in db.kv_items("ui:")}
+    old_ui = db.kv_get("ui_messages")  # миграция со старого формата (один большой JSON)
+    if old_ui:
+        for k, v in old_ui.items():
+            S.ui_messages.setdefault(int(k), set()).update(v)
+            db.kv_set(f"ui:{k}", sorted(S.ui_messages[int(k)]))
+        db.kv_set("ui_messages", None)
+    if S.mode == "file" and not S.file:
+        S.mode = "site"
+    archive_current()
+    log.info("Загружено из БД: пользователей %d, с классом %d, режим %s, тех.работы %s",
+             len(S.known), len(S.users), S.mode, S.maintenance)
+
+
+PREF_DEFAULTS = {"notify": 1, "notify_img": 0}
+
+
+def pref(uid, key) -> int:
+    return S.prefs.get(uid, {}).get(key, PREF_DEFAULTS[key])
+
+
+def set_pref(uid, key, value):
+    S.prefs.setdefault(uid, {})[key] = int(value)
+    db.save_pref(uid, key, value)
+
+
+def inc(name):
+    S.stats[name] += 1
+    db.inc_stat(name)
+
+
+def archive_current():
+    """Запоминает действующее расписание под его датой, чтобы «До звонка» знал уроки на каждый день."""
+    sch = current()
+    d = parse_date(sch.get("date", ""), now_local().date())
+    if not d or not sch.get("classes"):
+        return
+    key = d.isoformat()
+    changed = S.archive.get(key) != sch
+    if changed:
+        S.archive[key] = sch
+    old = (now_local().date() - timedelta(days=14)).isoformat()
+    for k in [k for k in S.archive if k < old]:
+        del S.archive[k]
+        changed = True
+    if changed:
+        db.kv_set("archive", S.archive)
+
+
+def schedule_for(d):
+    """Расписание на дату d (date) или None."""
+    sch = S.archive.get(d.isoformat())
+    if sch:
+        return sch
+    cur = current()
+    # дату в заголовке не распознали (например, тестовый файл) — считаем, что это расписание на сегодня
+    if d == now_local().date() and parse_date(cur.get("date", ""), d) is None and cur.get("classes"):
+        return cur
+    return None
+
+
+def set_mode(mode):
+    S.mode = mode
+    db.kv_set("mode", mode)
+    archive_current()
+
+
+def set_file(sch):
+    S.file = sch
+    db.kv_set("file", sch)
+    archive_current()
+
+
+def set_maintenance(v: bool):
+    S.maintenance = v
+    db.kv_set("maintenance", v)
 
 
 def current():
@@ -111,7 +209,7 @@ def current():
 
 
 def is_admin(user) -> bool:
-    return bool(user) and user.id == ADMIN_ID and (user.username or "").lower() == ADMIN_USERNAME
+    return bool(user) and user.id == ADMIN_ID
 
 
 # ---------- тех. работы ----------
@@ -120,7 +218,17 @@ class Stats(BaseMiddleware):
         u = data.get("event_from_user")
         if u and not is_admin(u):
             now = time.time()
-            S.known.setdefault(u.id, {"first": now})["last"] = now
+            uname, name = u.username or "", u.full_name or ""
+            rec = S.known.get(u.id)
+            if rec is None:
+                S.known[u.id] = {"first": now, "last": now, "username": uname, "name": name, "saved": now}
+                db.save_known(u.id, now, now, uname, name)
+            elif (rec.get("username") != uname or rec.get("name") != name
+                  or now - rec["last"] > 60 or rec.get("saved") is None):
+                rec.update(last=now, saved=now, username=uname, name=name)
+                db.save_known(u.id, rec["first"], now, uname, name)
+            else:
+                rec["last"] = now
         return await handler(event, data)
 
 
@@ -128,7 +236,7 @@ class Maintenance(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = data.get("event_from_user")
         if S.maintenance and not is_admin(user):
-            S.stats["blocked"] += 1
+            inc("blocked")
             if isinstance(event, CallbackQuery):
                 await event.answer("🛠 Идут технические работы", show_alert=True)
             elif isinstance(event, Message):
@@ -153,11 +261,13 @@ async def fetch_site():
             async with s.get(URL) as r:
                 r.raise_for_status()
                 S.site = parse_site(await r.text())
+                db.kv_set("site", S.site)
+                archive_current()
         S.last_error = None
     except Exception as e:
         S.last_error = f"{type(e).__name__}: {e}"
         log.warning("Ошибка проверки сайта: %s", S.last_error)
-    S.last_check = time.strftime("%d.%m %H:%M:%S")
+    S.last_check = now_local().strftime("%d.%m %H:%M:%S")
 
 
 def mark_seen(uid):
@@ -165,6 +275,16 @@ def mark_seen(uid):
     lessons = sch["classes"].get(cls) if cls else None
     if lessons is not None:
         S.seen[uid] = class_hash(sch["date"], lessons)
+        db.save_seen(uid, S.seen[uid])
+
+
+async def safe_call(fn, *args, **kwargs):
+    """Вызов Telegram API; при флуд-лимите ждёт и повторяет один раз."""
+    try:
+        return await fn(*args, **kwargs)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        return await fn(*args, **kwargs)
 
 
 async def notify_changes(bot: Bot):
@@ -180,15 +300,25 @@ async def notify_changes(bot: Bot):
         h = class_hash(sch["date"], lessons)
         if uid not in S.seen:
             S.seen[uid] = h
+            db.save_seen(uid, h)
             continue
         if S.seen[uid] == h:
             continue
         S.seen[uid] = h  # даже при ошибке, чтобы не слать повторно каждые 5 минут
+        db.save_seen(uid, h)
+        if not pref(uid, "notify"):  # пользователь выключил уведомления — просто помечаем как «получено»
+            continue
         try:
-            await bot.send_message(
-                uid, "🔔 <b>Расписание обновилось!</b>\n\n" + format_text(cls, sch["date"], lessons),
-                parse_mode="HTML")
-            S.stats["notified"] += 1
+            if pref(uid, "notify_img"):
+                png = await asyncio.to_thread(render_image, cls, sch["date"], lessons)
+                await safe_call(bot.send_photo, uid, BufferedInputFile(png, "schedule.png"),
+                                caption="🔔 Расписание обновилось!")
+            else:
+                await safe_call(
+                    bot.send_message,
+                    uid, "🔔 <b>Расписание обновилось!</b>\n\n" + format_text(cls, sch["date"], lessons),
+                    parse_mode="HTML")
+            inc("notified")
             await asyncio.sleep(0.05)
         except Exception as e:
             log.warning("Не отправлено %s: %s", uid, e)
@@ -204,6 +334,42 @@ async def poll_loop(bot: Bot):
         await asyncio.sleep(CHECK_INTERVAL)
 
 
+# ---------- управление интерфейсом ----------
+async def forget_ui(uid: int, bot: Bot):
+    """Удаляет старые сообщения-интерфейсы бота пользователя."""
+    ids = list(S.ui_messages.get(uid, set()))
+    if not ids:
+        return
+    for mid in ids:
+        try:
+            await bot.delete_message(uid, mid)
+        except TelegramBadRequest:
+            pass
+        except Exception as e:
+            log.debug("Не удалось удалить UI-сообщение %s/%s: %s", uid, mid, e)
+    S.ui_messages.pop(uid, None)
+    db.kv_set(f"ui:{uid}", None)
+
+
+def remember_ui(uid: int, message: Message):
+    S.ui_messages.setdefault(uid, set()).add(message.message_id)
+    db.kv_set(f"ui:{uid}", sorted(S.ui_messages[uid]))
+
+
+async def send_ui(bot: Bot, uid: int, text: str, **kwargs):
+    """Показывает новый экран и автоматически убирает предыдущий."""
+    await forget_ui(uid, bot)
+    msg = await bot.send_message(uid, text, **kwargs)
+    remember_ui(uid, msg)
+    return msg
+
+async def send_ui_photo(bot: Bot, uid: int, photo, **kwargs):
+    """Показывает новый экран-картинку вместо старого UI."""
+    await forget_ui(uid, bot)
+    msg = await bot.send_photo(uid, photo, **kwargs)
+    remember_ui(uid, msg)
+    return msg
+
 # ---------- клавиатуры ----------
 def main_kb(user):
     kb = ReplyKeyboardBuilder()
@@ -211,13 +377,22 @@ def main_kb(user):
     kb.button(text=BTN_IMAGE)
     kb.button(text=BTN_BELLS)
     kb.button(text=BTN_LEFT)
-    kb.button(text=BTN_CHANGE)
+    kb.button(text=BTN_SETTINGS)
     if is_admin(user):
         kb.button(text=BTN_ADMIN)
         kb.adjust(2, 2, 2)
     else:
         kb.adjust(2, 2, 1)
     return kb.as_markup(resize_keyboard=True)
+
+
+def cid(cls: str) -> str:
+    """Короткий id класса для callback_data (лимит Telegram — 64 байта, а названия кириллицей длинные)."""
+    return hashlib.md5(cls.encode()).hexdigest()[:8]
+
+
+def find_class(val: str, classes):
+    return next((c for c in classes if cid(c) == val or c == val), None)  # c == val — старые кнопки
 
 
 def grades_kb():
@@ -239,81 +414,125 @@ async def safe_edit(cb: CallbackQuery, text: str, kb=None):
         await cb.message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
-async def ask_grade(m: Message):
+async def ask_grade(m: Message, bot: Bot, prefix: str = ""):
     if not current()["classes"]:
-        return await m.answer("Расписание ещё не загружено, попробуйте через минуту 🙏")
-    await m.answer("Выбери параллель:", reply_markup=grades_kb())
+        return await send_ui(bot, m.from_user.id, "Расписание ещё не загружено, попробуйте через минуту 🙏")
+    await send_ui(bot, m.from_user.id, prefix + "🎓 <b>Выбери параллель:</b>",
+                  reply_markup=grades_kb(), parse_mode="HTML")
 
 
 # ---------- пользователь ----------
 @router.message(CommandStart())
-async def start(m: Message):
-    await m.answer("👋 Привет! Я показываю расписание школы №34 и сообщаю, когда оно меняется. Наш канал https://t.me/school34b просим подписаться что бы знать все новости.",
-                   reply_markup=main_kb(m.from_user))
+async def start(m: Message, bot: Bot):
     cls = S.users.get(m.from_user.id)
     if cls:
-        await m.answer(f"Твой класс: <b>{html.escape(cls)}</b>", parse_mode="HTML")
+        await send_ui(bot, m.from_user.id,
+                      f"👋 <b>Школьный бот №34</b>\n\n🎓 Твой класс: <b>{html.escape(cls)}</b>\n\nВыбери нужный раздел ниже 👇",
+                      reply_markup=main_kb(m.from_user), parse_mode="HTML")
     else:
-        await ask_grade(m)
+        await send_ui(bot, m.from_user.id,
+                      "👋 <b>Школьный бот №34</b>\n\nСначала выбери свой класс 👇",
+                      reply_markup=main_kb(m.from_user), parse_mode="HTML")
+        await ask_grade(m, bot)
 
 
 @router.callback_query(F.data.startswith("g:"))
-async def pick_grade(cb: CallbackQuery):
+async def pick_grade(cb: CallbackQuery, bot: Bot):
     g = int(cb.data[2:])
     classes = sorted(c for c in current()["classes"] if grade_of(c) == g)
     kb = InlineKeyboardBuilder()
     for c in classes:
-        kb.button(text=c, callback_data=f"c:{c}")
+        kb.button(text=c, callback_data=f"c:{cid(c)}")
     kb.button(text="⬅️ Назад", callback_data="chg")
     kb.adjust(3)
     await safe_edit(cb, f"{g} классы — выбери свой:", kb.as_markup())
+    remember_ui(cb.from_user.id, cb.message)
     await cb.answer()
 
 
 @router.callback_query(F.data.startswith("c:"))
-async def pick_class(cb: CallbackQuery):
-    cls = cb.data[2:]
+async def pick_class(cb: CallbackQuery, bot: Bot):
+    cls = find_class(cb.data[2:], current()["classes"])
+    if cls is None:
+        await cb.answer("Такого класса уже нет в расписании, выбери заново", show_alert=True)
+        return await safe_edit(cb, "🎓 <b>Выбери параллель:</b>", grades_kb())
     S.users[cb.from_user.id] = cls
+    db.save_class(cb.from_user.id, cls)
     mark_seen(cb.from_user.id)
     await safe_edit(cb, f"✅ Класс: <b>{html.escape(cls)}</b>")
-    await cb.message.answer("Кнопки внизу 👇", reply_markup=main_kb(cb.from_user))
+    remember_ui(cb.from_user.id, cb.message)
+    await cb.message.answer("Готово! Выбери раздел ниже 👇", reply_markup=main_kb(cb.from_user))
     await cb.answer()
 
 
 @router.callback_query(F.data == "chg")
-async def change_cb(cb: CallbackQuery):
-    await safe_edit(cb, "Выбери параллель:", grades_kb())
+async def change_cb(cb: CallbackQuery, bot: Bot):
+    await safe_edit(cb, "🎓 <b>Выбери параллель:</b>", grades_kb())
+    remember_ui(cb.from_user.id, cb.message)
     await cb.answer()
 
 
-@router.message(F.text == BTN_CHANGE)
-async def change_btn(m: Message):
-    await ask_grade(m)
+def settings_text(uid) -> str:
+    cls = S.users.get(uid)
+    return ("⚙️ <b>Настройки</b>\n\n"
+            f"🎓 Класс: <b>{html.escape(cls) if cls else 'не выбран'}</b>\n"
+            f"🔔 Уведомления об изменении расписания: <b>{'включены' if pref(uid, 'notify') else 'выключены'}</b>\n"
+            f"📨 Присылать уведомления: <b>{'картинкой' if pref(uid, 'notify_img') else 'текстом'}</b>\n\n"
+            "📣 <i>Важные сообщения от администрации (рассылки) отключить нельзя.</i>")
 
 
-async def send_schedule(m: Message, as_image: bool):
+def settings_kb(uid):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎓 Сменить класс", callback_data="chg")
+    kb.button(text=f"🔔 Уведомления: {'ВКЛ ✅' if pref(uid, 'notify') else 'выкл 🔕'}", callback_data="s:notify")
+    kb.button(text=f"📨 Формат: {'картинка 🖼' if pref(uid, 'notify_img') else 'текст 📝'}", callback_data="s:fmt")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+@router.message(F.text.in_({BTN_SETTINGS, BTN_CHANGE}))
+async def settings_btn(m: Message, bot: Bot):
+    await send_ui(bot, m.from_user.id, settings_text(m.from_user.id), reply_markup=settings_kb(m.from_user.id), parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("s:"))
+async def settings_cb(cb: CallbackQuery, bot: Bot):
+    uid, act = cb.from_user.id, cb.data[2:]
+    if act == "notify":
+        on = not pref(uid, "notify")
+        set_pref(uid, "notify", on)
+        if on:
+            mark_seen(uid)  # не присылать то, что изменилось, пока уведомления были выключены
+    elif act == "fmt":
+        set_pref(uid, "notify_img", not pref(uid, "notify_img"))
+    await safe_edit(cb, settings_text(uid), settings_kb(uid))
+    remember_ui(uid, cb.message)
+    await cb.answer("Сохранено")
+
+
+async def send_schedule(m: Message, bot: Bot, as_image: bool):
     cls, sch = S.users.get(m.from_user.id), current()
     lessons = sch["classes"].get(cls) if cls else None
     if lessons is None:
-        await m.answer("Сначала выбери класс 👇")
-        return await ask_grade(m)
+        return await ask_grade(m, bot, "Сначала выбери класс 👇\n\n")
     mark_seen(m.from_user.id)
-    S.stats["image" if as_image else "text"] += 1
+    inc("image" if as_image else "text")
     if as_image:
-        png = render_image(cls, sch["date"], lessons)
-        await m.answer_photo(BufferedInputFile(png, "schedule.png"))
+        png = await asyncio.to_thread(render_image, cls, sch["date"], lessons)
+        await send_ui_photo(bot, m.from_user.id, BufferedInputFile(png, "schedule.png"),
+                            caption=f"🖼 <b>Расписание {html.escape(cls)}</b>", parse_mode="HTML")
     else:
-        await m.answer(format_text(cls, sch["date"], lessons), parse_mode="HTML")
+        await send_ui(bot, m.from_user.id, format_text(cls, sch["date"], lessons), parse_mode="HTML")
 
 
 @router.message(F.text == BTN_SCHEDULE)
-async def btn_text(m: Message):
-    await send_schedule(m, False)
+async def btn_text(m: Message, bot: Bot):
+    await send_schedule(m, bot, False)
 
 
 @router.message(F.text == BTN_IMAGE)
-async def btn_img(m: Message):
-    await send_schedule(m, True)
+async def btn_img(m: Message, bot: Bot):
+    await send_schedule(m, bot, True)
 
 
 def _min(t: str) -> int:
@@ -326,55 +545,85 @@ def _fmt_left(mins: int) -> str:
     return f"{h} ч {m} мин" if h else f"{m} мин"
 
 
-def countdown_text(cls: str, lessons: list) -> str:
-    now = now_local()
-    if now.weekday() == 6:
-        return "😴 Сегодня воскресенье — уроков нет!"
+WEEKDAYS = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"]
+WEEKDAYS_NOM = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
+              "октября", "ноября", "декабря"]
+
+
+def day_countdown(lessons: list, now: datetime):
+    """Отсчёт внутри сегодняшнего дня -> (текст, закончено). закончено=True: уроков нет или уже кончились."""
     bells = BELLS_SAT if now.weekday() == 5 else BELLS_WEEKDAY
     t = now.hour * 60 + now.minute
     subj = {l["n"]: l["subject"] for l in visible(lessons) if 1 <= l["n"] <= len(bells)}
     if not subj:
-        return f"У класса {cls} в расписании нет уроков 🎉"
-    name = lambda i: subj.get(i) if subj.get(i) not in (None, "", "---") else "окно"
+        return None, True
+    name = lambda i: html.escape(subj[i]) if subj.get(i) not in (None, "", "---") else "окно"
     first_n, last_n = min(subj), max(subj)
     head = f"🕒 Сейчас {now:%H:%M}\n"
     if t < _min(bells[first_n - 1][0]):
         return (head + f"🌅 Уроки ещё не начались. Первый урок — {first_n}-й в {bells[first_n - 1][0]}: {name(first_n)}\n"
-                f"⏳ Осталось: {_fmt_left(_min(bells[first_n - 1][0]) - t)}")
+                f"⏳ Осталось: {_fmt_left(_min(bells[first_n - 1][0]) - t)}"), False
     if t >= _min(bells[last_n - 1][1]):
-        return head + "🎉 Твои уроки на сегодня закончились. Свобода!"
+        return None, True
     for i, (a, b) in enumerate(bells, 1):
         if _min(a) <= t < _min(b):
             nxt = f"\nДальше: {name(i + 1)}" if i < last_n else "\nЭто твой последний урок 🏁"
-            return head + f"📚 Идёт {i}-й урок: {name(i)}\n⏳ До звонка: {_fmt_left(_min(b) - t)}{nxt}"
+            return head + f"📚 Идёт {i}-й урок: {name(i)}\n⏳ До звонка: {_fmt_left(_min(b) - t)}{nxt}", False
         if t < _min(a):
-            return head + f"☕ Перемена. До {i}-го урока ({name(i)}): {_fmt_left(_min(a) - t)}"
-    return head + "🎉 Уроки закончились."
+            return head + f"☕ Перемена. До {i}-го урока ({name(i)}): {_fmt_left(_min(a) - t)}", False
+    return None, True
+
+
+def countdown_text(cls: str) -> str:
+    """Сегодняшние уроки, пока они идут; после окончания — расписание на ближайший следующий день."""
+    now = now_local()
+    today = now.date()
+    head = f"🕒 Сейчас {now:%H:%M}\n"
+    if now.weekday() == 6:
+        intro = "😴 Сегодня воскресенье — уроков нет!"
+    else:
+        sch = schedule_for(today)
+        lessons = sch["classes"].get(cls) if sch else None
+        if sch is None:
+            intro = "ℹ️ Расписания на сегодня у бота нет."
+        elif lessons is None:
+            intro = f"ℹ️ Класса {html.escape(cls)} нет в расписании на сегодня."
+        else:
+            text, done = day_countdown(lessons, now)
+            if not done:
+                return text + f"\n\n<i>По расписанию: {html.escape(sch['date'])}</i>"
+            intro = ("🎉 Твои уроки на сегодня закончились. Свобода!" if visible(lessons)
+                     else "🎉 Сегодня у твоего класса нет уроков!")
+    for k in range(1, 8):
+        d = today + timedelta(days=k)
+        nsch = schedule_for(d)
+        nl = nsch["classes"].get(cls) if nsch else None
+        if nl is None or not visible(nl):
+            continue
+        bells = BELLS_SAT if d.weekday() == 5 else BELLS_WEEKDAY
+        firsts = [l["n"] for l in visible(nl) if 1 <= l["n"] <= len(bells)]
+        start = f" Первый урок в {bells[min(firsts) - 1][0]}." if firsts else ""
+        label = "Завтра" if k == 1 else f"В {WEEKDAYS[d.weekday()]}"
+        return (f"{head}{intro}\n\n📆 {label}, {d.day} {MONTHS_GEN[d.month - 1]} ({WEEKDAYS_NOM[d.weekday()]}).{start}\n\n"
+                + format_text(cls, nsch["date"], nl))
+    return (f"{head}{intro}\n\nРасписание на завтра ещё не опубликовано — "
+            f"как только оно появится, я пришлю уведомление 🔔")
 
 
 @router.message(F.text == BTN_LEFT)
-async def left_btn(m: Message):
-    cls, sch = S.users.get(m.from_user.id), current()
-    lessons = sch["classes"].get(cls) if cls else None
-    if lessons is None:
-        await m.answer("Сначала выбери класс 👇")
-        return await ask_grade(m)
-    S.stats["left"] += 1
-    await m.answer(countdown_text(cls, lessons) + f"\n\n<i>По расписанию: {html.escape(sch['date'])}</i>",
-                   parse_mode="HTML")
+async def left_btn(m: Message, bot: Bot):
+    cls = S.users.get(m.from_user.id)
+    if not cls or not current()["classes"]:
+        return await ask_grade(m, bot, "Сначала выбери класс 👇\n\n")
+    inc("left")
+    await send_ui(bot, m.from_user.id, countdown_text(cls), parse_mode="HTML")
 
 
 @router.message(F.text == BTN_BELLS)
-async def bells(m: Message):
-    S.stats["bells"] += 1
-    custom = S.bells_text or S.bells_photos
-    if S.bells_text or not S.bells_photos:
-        await m.answer(S.bells_text or DEFAULT_BELLS)
-    if S.bells_photos:
-        if len(S.bells_photos) == 1:
-            await m.answer_photo(S.bells_photos[0])
-        else:
-            await m.answer_media_group([InputMediaPhoto(media=f) for f in S.bells_photos[:10]])
+async def bells(m: Message, bot: Bot):
+    inc("bells")
+    await send_ui(bot, m.from_user.id, BELLS_TEXT)
 
 
 # ---------- админ-панель ----------
@@ -384,16 +633,16 @@ def admin_kb():
     kb.button(text="📊 Статистика", callback_data="a:stats")
     kb.button(text="📣 Рассылка", callback_data="a:say")
     kb.button(text="📚 Вся школа текстом", callback_data="a:all")
+    kb.button(text="👥 Кто в каком классе", callback_data="a:ul")
     kb.button(text="📄 Загрузить файл (.json)", callback_data="a:upload")
-    kb.button(text="🔔 Звонки: текст", callback_data="a:bt")
-    kb.button(text="🔔 Звонки: фото", callback_data="a:bp")
-    kb.button(text="♻️ Звонки по умолчанию", callback_data="a:bd")
     kb.button(text="🧪 Тестовое расписание", callback_data="a:test")
     kb.button(text="📥 Скачать шаблон", callback_data="a:tpl")
     kb.button(text=f"🔀 Режим: {'ФАЙЛ' if S.mode == 'file' else 'САЙТ'}", callback_data="a:mode")
     kb.button(text="🔄 Проверить сайт сейчас", callback_data="a:check")
     kb.button(text="🗑 Удалить файл", callback_data="a:del")
-    kb.adjust(1, 2, 1, 1, 2, 1, 2, 1, 1, 1)
+    kb.button(text="💾 Скачать БД", callback_data="a:dbget")
+    kb.button(text="📤 Загрузить БД", callback_data="a:dbput")
+    kb.adjust(1, 2, 1, 1, 2, 1, 1, 1, 1, 2)
     return kb.as_markup()
 
 
@@ -404,6 +653,7 @@ def stats_text():
     users = [c for uid, c in S.users.items() if uid != ADMIN_ID]
     active = sum(1 for k in S.known.values() if k["last"] > day)
     new = sum(1 for k in S.known.values() if k["first"] > day)
+    muted = sum(1 for uid in S.known if not pref(uid, "notify"))
     by_grade = Counter(grade_of(c) for c in users)
     grades = "\n".join(f"  {g} кл.: {n}" for g, n in sorted(by_grade.items())) or "  —"
     top = "\n".join(f"  {html.escape(c)}: {n}" for c, n in Counter(users).most_common(5)) or "  —"
@@ -419,10 +669,11 @@ def stats_text():
             f"⏰ «До звонка»: {S.stats['left']}\n"
             f"🔔 Открыли звонки: {S.stats['bells']}\n"
             f"🔔 Уведомлений отправлено: {S.stats['notified']}\n"
+            f"🔕 Выключили уведомления: {muted}\n"
             f"📣 Рассылок: {S.stats['broadcast']}\n"
             f"🛠 Отказов на тех. работах: {S.stats['blocked']}\n"
             f"⏱ Бот работает: {up // 3600} ч {up % 3600 // 60} мин\n"
-            f"<i>Статистика хранится в памяти и обнуляется при перезапуске.</i>")
+            f"<i>Всё хранится в базе данных и сохраняется после перезапуска.</i>")
 
 
 @router.message(Command("say"))
@@ -436,23 +687,22 @@ async def say_cmd(m: Message, bot: Bot):
     target, text = parts[1].lower(), parts[2]
     if target in ("all", "все"):
         ids = list(S.known)
-    elif target.isdigit():
-        ids = [u for u, c in S.users.items() if grade_of(c) == int(target)]
     else:
-        cls = norm_class(target)
-        ids = [u for u, c in S.users.items() if c == cls]
+        classes = set(match_classes(target))
+        ids = [u for u, c in S.users.items() if c in classes]
     ids = [u for u in ids if u != ADMIN_ID]
     if not ids:
         return await m.answer("Некому отправлять: такого класса/получателей нет.")
     ok = 0
     for uid in ids:
         try:
-            await bot.send_message(uid, "📣 <b>Сообщение от администрации</b>\n\n" + html.escape(text), parse_mode="HTML")
+            await safe_call(bot.send_message, uid, "📣 <b>Сообщение от администрации</b>\n\n" + html.escape(text),
+                            parse_mode="HTML")
             ok += 1
             await asyncio.sleep(0.05)
         except Exception as e:
             log.warning("Рассылка: не доставлено %s: %s", uid, e)
-    S.stats["broadcast"] += 1
+    inc("broadcast")
     await m.answer(f"✅ Доставлено: {ok} из {len(ids)}")
 
 
@@ -460,6 +710,130 @@ SAY_HELP = ("📣 <b>Рассылка</b>\n"
             "<code>/say all Текст</code> — всем\n"
             "<code>/say 5 Текст</code> — всем пятиклассникам\n"
             "<code>/say 5а Текст</code> — одному классу")
+
+
+# ---------- кто в каком классе ----------
+def match_classes(target: str) -> list:
+    """'5' -> все 5-е классы; '5а' -> 5а (и 5а с профилем); берутся только классы, где есть пользователи."""
+    present = set(S.users.values())
+    target = target.strip().lower()
+    if target.isdigit():
+        found = [c for c in present if grade_of(c) == int(target)]
+    else:
+        cls = norm_class(target)
+        found = [c for c in present if cls and (c == cls or c.startswith(cls + " "))]
+    return sorted(found, key=lambda c: (grade_of(c), c))
+
+
+def class_uids(cls: str) -> list:
+    return sorted(u for u, c in S.users.items() if c == cls and u != ADMIN_ID)
+
+
+def user_line(uid: int) -> str:
+    rec = S.known.get(uid, {})
+    un, name = rec.get("username"), rec.get("name")
+    if un:
+        who = f"@{html.escape(un)}" + (f" · {html.escape(name)}" if name else "")
+    else:
+        who = f'<a href="tg://user?id={uid}">{html.escape(name or "без имени")}</a> · нет username'
+    return f"• {who} · <code>{uid}</code>"
+
+
+def users_report(classes: list, limit: int = 3800) -> list:
+    lines = []
+    for c in classes:
+        uids = class_uids(c)
+        lines.append(f"🎓 <b>{html.escape(c)}</b> — {len(uids)} чел.")
+        lines += [user_line(u) for u in uids]
+        lines.append("")
+    chunks, cur = [], ""
+    for ln in lines:
+        if cur and len(cur) + len(ln) + 1 > limit:
+            chunks.append(cur)
+            cur = ""
+        cur += ln + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    return chunks
+
+
+def users_overview_kb():
+    kb = InlineKeyboardBuilder()
+    counts = Counter(c for u, c in S.users.items() if u != ADMIN_ID)
+    for c in sorted(counts, key=lambda c: (grade_of(c), c)):
+        kb.button(text=f"{c} ({counts[c]})", callback_data=f"a:uc:{cid(c)}")
+    kb.adjust(3)
+    return kb.as_markup()
+
+
+USERS_HELP = ("👥 <b>Кто в каком классе</b>\nВыбери класс (в скобках — сколько человек).\n"
+              "Или командой: <code>/users 5а</code> · <code>/users 5</code> (вся параллель)")
+
+
+@router.message(Command("users"))
+async def users_cmd(m: Message):
+    if not is_admin(m.from_user):
+        return
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        if not any(u != ADMIN_ID for u in S.users):
+            return await m.answer("Пока никто не выбрал класс.")
+        return await m.answer(USERS_HELP, reply_markup=users_overview_kb(), parse_mode="HTML")
+    classes = match_classes(parts[1])
+    if not classes:
+        return await m.answer("Такого класса нет среди выбранных пользователями.")
+    for chunk in users_report(classes):
+        await m.answer(chunk, parse_mode="HTML")
+
+
+# ---------- выгрузка / загрузка БД ----------
+async def send_db(bot: Bot, chat_id: int, caption: str):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "export.db")
+        await asyncio.to_thread(db.export_to, path)
+        data = Path(path).read_bytes()
+    name = f"bot_{now_local():%Y-%m-%d_%H-%M}.db"
+    await safe_call(bot.send_document, chat_id, BufferedInputFile(data, name), caption=caption)
+
+
+async def backup_loop(bot: Bot):
+    """Раз в BACKUP_HOURS часов присылает админу копию БД — на случай, если хостинг сотрёт диск."""
+    if BACKUP_HOURS <= 0:
+        return
+    interval = BACKUP_HOURS * 3600
+    while True:
+        wait = max(60.0, db.kv_get("last_backup", 0) + interval - time.time())
+        await asyncio.sleep(wait)
+        try:
+            await send_db(bot, ADMIN_ID, "🗓 Автоматическая копия БД. Чтобы восстановить — пришли этот файл боту.")
+            db.kv_set("last_backup", time.time())
+        except Exception:
+            log.exception("Не удалось отправить автокопию БД")
+            db.kv_set("last_backup", time.time() - interval + 3600)  # повтор через час
+
+
+async def restore_db(m: Message, bot: Bot, raw: bytes):
+    """Заменяет базу присланным файлом. Старую базу сначала отправляет админу как резерв."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "upload.db")
+        Path(path).write_bytes(raw)
+        try:
+            await asyncio.to_thread(db.check_file, path)
+        except ValueError as e:
+            return await m.answer(f"❌ Не загрузил: {e}")
+        try:
+            await send_db(bot, m.chat.id, "💾 Резерв: база, которая была ДО загрузки.")
+        except Exception as e:
+            return await m.answer(f"❌ Не смог сделать резервную копию текущей БД ({e}). Загрузка отменена.")
+        try:
+            copied = await asyncio.to_thread(db.import_from, path)
+        except Exception as e:
+            log.exception("Ошибка загрузки БД")
+            return await m.answer(f"❌ Ошибка при загрузке: {e}\nТекущая база не изменена.")
+    reload_state()
+    await m.answer("✅ <b>База загружена.</b>\n"
+                   f"Пользователей в файле: {copied.get('users', 0)} · с классом: {len(S.users)}\n"
+                   f"Режим: {S.mode} · файл расписания: {'есть' if S.file else 'нет'}\n/admin", parse_mode="HTML")
 
 
 def status_text():
@@ -501,8 +875,29 @@ async def admin_cb(cb: CallbackQuery, bot: Bot):
     if not is_admin(cb.from_user):
         return await cb.answer("⛔ Нет доступа", show_alert=True)
     act = cb.data[2:]
+    if act == "ul":
+        if not any(u != ADMIN_ID for u in S.users):
+            return await cb.answer("Пока никто не выбрал класс", show_alert=True)
+        await cb.message.answer(USERS_HELP, reply_markup=users_overview_kb(), parse_mode="HTML")
+        return await cb.answer()
+    if act.startswith("uc:"):
+        cls = next((c for c in set(S.users.values()) if cid(c) == act[3:]), None)
+        if cls is None:
+            return await cb.answer("Класс не найден (список изменился)", show_alert=True)
+        for chunk in users_report([cls]):
+            await cb.message.answer(chunk, parse_mode="HTML")
+        return await cb.answer()
+    if act == "dbget":
+        await cb.answer("Готовлю файл…")
+        await send_db(bot, cb.from_user.id, "💾 Копия БД. Чтобы восстановить — пришли этот файл боту документом.")
+        return
+    if act == "dbput":
+        await cb.message.answer(
+            "📤 <b>Загрузка БД</b>\nПришли файл <code>.db</code> (полученный через «💾 Скачать БД») документом.\n"
+            "Текущая база будет заменена; её копию я сначала пришлю тебе сюда как резерв.", parse_mode="HTML")
+        return await cb.answer()
     if act == "maint":
-        S.maintenance = not S.maintenance
+        set_maintenance(not S.maintenance)
         if not S.maintenance:
             await notify_changes(bot)  # разослать то, что накопилось за время работ
     elif act == "stats":
@@ -515,82 +910,60 @@ async def admin_cb(cb: CallbackQuery, bot: Bot):
             await cb.message.answer(chunk, parse_mode="HTML")
     elif act == "upload":
         await cb.message.answer("Пришли .json-файл документом (формат — кнопка «Скачать шаблон»).")
-    elif act == "bt":
-        S.awaiting = "bells_text"
-        await cb.message.answer("Пришли следующим сообщением текст расписания звонков. /cancel — отмена.")
-    elif act == "bp":
-        S.awaiting, S.bells_photos = "bells_photo", []
-        await cb.message.answer("Пришли фото расписания звонков (можно несколько по одному). "
-                                "Когда закончишь — нажми «Готово».", reply_markup=done_kb())
-    elif act == "bdone":
-        S.awaiting = None
-        await cb.message.answer(f"✅ Сохранено фото: {len(S.bells_photos)}.")
-    elif act == "bd":
-        S.bells_text, S.bells_photos, S.awaiting = None, [], None
     elif act == "tpl":
+        if not TEST_FILE.exists():
+            return await cb.answer("Файл test_schedule.json не найден рядом с ботом", show_alert=True)
         await cb.message.answer_document(BufferedInputFile(TEST_FILE.read_bytes(), "schedule_template.json"))
     elif act == "test":
-        S.file, S.mode = load_file_schedule(TEST_FILE.read_bytes()), "file"
+        if not TEST_FILE.exists():
+            return await cb.answer("Файл test_schedule.json не найден рядом с ботом", show_alert=True)
+        set_file(load_file_schedule(TEST_FILE.read_bytes()))
+        set_mode("file")
         await notify_changes(bot)
     elif act == "mode":
         if S.mode == "site" and not S.file:
             return await cb.answer("Сначала загрузи файл", show_alert=True)
-        S.mode = "file" if S.mode == "site" else "site"
+        set_mode("file" if S.mode == "site" else "site")
         await notify_changes(bot)
     elif act == "check":
         await fetch_site()
         await notify_changes(bot)
     elif act == "del":
-        S.file, S.mode = None, "site"
+        set_file(None)
+        set_mode("site")
         await notify_changes(bot)
     await safe_edit(cb, status_text(), admin_kb())
     await cb.answer("Готово")
 
 
-# ---------- файлы и звонки от админа ----------
-def done_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="✅ Готово", callback_data="a:bdone")
-    return kb.as_markup()
-
-
-@router.message(F.photo)
-async def got_photo(m: Message):
-    if is_admin(m.from_user) and S.awaiting == "bells_photo":
-        S.bells_photos.append(m.photo[-1].file_id)
-        await m.answer(f"Фото добавлено ({len(S.bells_photos)}). Пришли ещё или нажми «Готово».", reply_markup=done_kb())
-
-
+# ---------- файлы от админа ----------
 @router.message(F.document)
 async def got_file(m: Message, bot: Bot):
     if not is_admin(m.from_user):
         return
-    if m.document.file_size > 1_000_000:
-        return await m.answer("Файл слишком большой.")
+    size = m.document.file_size or 0
+    if size > MAX_DB_SIZE:
+        return await m.answer("Файл слишком большой (лимит Telegram для ботов — 20 МБ).")
     buf = io.BytesIO()
     await bot.download(m.document, destination=buf)
+    raw = buf.getvalue()
+    if raw[:16] == db.SQLITE_MAGIC:  # это база данных, а не расписание
+        return await restore_db(m, bot, raw)
+    if len(raw) > 1_000_000:
+        return await m.answer("Файл расписания слишком большой.")
     try:
-        S.file = load_file_schedule(buf.getvalue())
+        set_file(load_file_schedule(raw))
     except Exception as e:
         return await m.answer(f"❌ Не смог разобрать файл: {e}")
-    S.mode = "file"
+    set_mode("file")
     await notify_changes(bot)
     await m.answer(f"✅ Файл загружен: классов — {len(S.file['classes'])}. Режим: файл.\n/admin")
 
 
-@router.message(Command("cancel"))
-async def cancel_cmd(m: Message):
-    if is_admin(m.from_user):
-        S.awaiting = None
-        await m.answer("Отменено.")
-
-
-@router.message(F.text)
-async def free_text(m: Message):
-    """Админ присылает текст звонков после кнопки «Звонки: текст». Остальным не отвечаем."""
-    if is_admin(m.from_user) and S.awaiting == "bells_text" and not m.text.startswith("/"):
-        S.bells_text, S.awaiting = m.text, None
-        await m.answer("✅ Расписание звонков обновлено.")
+@router.message(F.text, F.chat.type == "private")
+async def fallback(m: Message, bot: Bot):
+    """Всё, что не распознано: подсказываем про кнопки (админский /say и т.п. обработаны выше)."""
+    await send_ui(bot, m.from_user.id, "Не понял 🤔\n\nПользуйся кнопками внизу 👇", reply_markup=main_kb(m.from_user))
 
 
 @router.errors()
@@ -605,20 +978,29 @@ async def health_server():
     if not port:
         return
     app = web.Application()
-    app.router.add_get("/", lambda r: web.Response(text="ok"))
+    async def ok(_):
+        return web.Response(text="ok")
+
+    app.router.add_get("/", ok)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(port)).start()
 
 
 async def main():
+    load_state()
     bot = Bot(BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
     await health_server()
-    task = asyncio.create_task(poll_loop(bot))  # noqa: F841
-    await dp.start_polling(bot)
+    tasks = [asyncio.create_task(poll_loop(bot)), asyncio.create_task(backup_loop(bot))]
+    try:
+        await dp.start_polling(bot)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
