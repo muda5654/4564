@@ -34,6 +34,9 @@ URL = os.getenv("SCHEDULE_URL",
                 "https://school34-ku.ru/raspisanie-urokov-grafik-konsultatsij/godovoj-kalendarnyj-uchebnyj-grafik-2")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))  # секунды (5 минут)
 BACKUP_HOURS = float(os.getenv("BACKUP_HOURS", "24"))     # как часто слать копию БД админу (0 — выключить)
+IDEAS_CHAT_ENV = os.getenv("IDEAS_CHAT_ID")                # (необязательно) id группы для идей; обычно задаётся командой /ideas_here
+IDEA_WAIT_SEC = 600                                       # сколько ждём текст идеи после нажатия кнопки
+IDEA_MAX_LEN = 2000
 MAX_DB_SIZE = 20 * 1024 * 1024                            # лимит Telegram на скачивание файла ботом
 TEST_FILE = Path(__file__).with_name("test_schedule.json")
 
@@ -110,6 +113,7 @@ class S:  # рабочая копия в памяти; всё важное ду�
     last_error = None
     ui_messages = {}          # user_id -> set(message_id)
     menu_msg = {}             # user_id -> id сообщения, на котором висит меню-клавиатура
+    idea_wait = {}            # user_id -> время, когда нажал «Подать идею» (ждём от него текст)
 
 
 def load_state():
@@ -222,7 +226,8 @@ def is_admin(user) -> bool:
 class Stats(BaseMiddleware):
     async def __call__(self, handler, event, data):
         u = data.get("event_from_user")
-        if u and not is_admin(u):
+        chat = data.get("event_chat")
+        if u and not is_admin(u) and (chat is None or chat.type == "private"):
             now = time.time()
             uname, name = u.username or "", u.full_name or ""
             rec = S.known.get(u.id)
@@ -343,6 +348,7 @@ async def poll_loop(bot: Bot):
 # ---------- управление интерфейсом ----------
 async def forget_ui(uid: int, bot: Bot):
     """Удаляет старые сообщения-интерфейсы бота пользователя."""
+    S.idea_wait.pop(uid, None)  # ушёл в другой раздел — больше не ждём от него идею
     ids = list(S.ui_messages.get(uid, set()))
     if not ids:
         return
@@ -656,6 +662,7 @@ def admin_kb():
     kb.button(text=f"🛠 Тех. работы: {'ВКЛ ✅' if S.maintenance else 'выкл'}", callback_data="a:maint")
     kb.button(text="📊 Статистика", callback_data="a:stats")
     kb.button(text="📣 Рассылка", callback_data="a:say")
+    kb.button(text="💡 Подать идею", callback_data="a:idea")
     kb.button(text="📚 Вся школа текстом", callback_data="a:all")
     kb.button(text="👥 Кто в каком классе", callback_data="a:ul")
     kb.button(text="📄 Загрузить файл (.json)", callback_data="a:upload")
@@ -666,7 +673,7 @@ def admin_kb():
     kb.button(text="🗑 Удалить файл", callback_data="a:del")
     kb.button(text="💾 Скачать БД", callback_data="a:dbget")
     kb.button(text="📤 Загрузить БД", callback_data="a:dbput")
-    kb.adjust(1, 2, 1, 1, 2, 1, 1, 1, 1, 2)
+    kb.adjust(1, 2, 1, 1, 1, 2, 1, 1, 1, 1, 2)
     return kb.as_markup()
 
 
@@ -695,6 +702,7 @@ def stats_text():
             f"🔔 Уведомлений отправлено: {S.stats['notified']}\n"
             f"🔕 Выключили уведомления: {muted}\n"
             f"📣 Рассылок: {S.stats['broadcast']}\n"
+            f"💡 Идей получено: {S.stats['ideas']}\n"
             f"🛠 Отказов на тех. работах: {S.stats['blocked']}\n"
             f"⏱ Бот работает: {up // 3600} ч {up % 3600 // 60} мин\n"
             f"<i>Всё хранится в базе данных и сохраняется после перезапуска.</i>")
@@ -868,6 +876,7 @@ def status_text():
             f"Дата: {html.escape(current()['date'] or '—')}\n"
             f"Классов: {len(current()['classes'])}\n"
             f"Пользователей: {len(S.known)}\n"
+            f"Чат для идей: {'настроен ✅' if ideas_chat() else 'не настроен (/ideas_here в группе)'}\n"
             f"Последняя проверка: {S.last_check or '—'}\n"
             f"Ошибка: {err}")
 
@@ -920,6 +929,26 @@ async def admin_cb(cb: CallbackQuery, bot: Bot):
             "📤 <b>Загрузка БД</b>\nПришли файл <code>.db</code> (полученный через «💾 Скачать БД») документом.\n"
             "Текущая база будет заменена; её копию я сначала пришлю тебе сюда как резерв.", parse_mode="HTML")
         return await cb.answer()
+    if act == "idea":
+        if not ideas_chat():
+            return await cb.answer("Сначала настрой группу: добавь бота в группу и отправь там /ideas_here",
+                                   show_alert=True)
+        n = len([u for u in S.known if u != ADMIN_ID])
+        kb = InlineKeyboardBuilder()
+        kb.button(text="✅ Отправить всем", callback_data="a:idea_go")
+        kb.button(text="✖️ Отмена", callback_data="a:idea_no")
+        kb.adjust(2)
+        await cb.message.answer(f"💡 Разослать приглашение подать идею? Получателей: <b>{n}</b>",
+                                reply_markup=kb.as_markup(), parse_mode="HTML")
+        return await cb.answer()
+    if act == "idea_no":
+        await cb.message.delete()
+        return await cb.answer("Отменено")
+    if act == "idea_go":
+        await cb.answer("Рассылаю…")
+        await safe_edit(cb, "⏳ Рассылаю приглашение…")
+        ok, total = await broadcast_idea(bot)
+        return await safe_edit(cb, f"✅ Приглашение доставлено: {ok} из {total}")
     if act == "maint":
         set_maintenance(not S.maintenance)
         if not S.maintenance:
@@ -982,6 +1011,102 @@ async def got_file(m: Message, bot: Bot):
     set_mode("file")
     await notify_changes(bot)
     await m.answer(f"✅ Файл загружен: классов — {len(S.file['classes'])}. Режим: файл.\n/admin")
+
+
+# ---------- идеи ----------
+def ideas_chat():
+    """id группы, куда складываются идеи (из БД, иначе из переменной окружения)."""
+    cid_ = db.kv_get("ideas_chat")
+    if cid_:
+        return int(cid_)
+    return int(IDEAS_CHAT_ENV) if IDEAS_CHAT_ENV else None
+
+
+def idea_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="💡 Подать идею", callback_data="idea:new")
+    return kb.as_markup()
+
+
+async def broadcast_idea(bot: Bot):
+    """Шлёт всем пользователям сообщение с кнопкой «Подать идею»."""
+    ids = [u for u in S.known if u != ADMIN_ID]
+    ok = 0
+    for uid in ids:
+        try:
+            await safe_call(bot.send_message, uid,
+                            "💡 <b>Есть идея?</b>\n\nНажмите на кнопку снизу, чтобы подать идею 👇",
+                            reply_markup=idea_kb(), parse_mode="HTML")
+            ok += 1
+            await asyncio.sleep(0.05)
+        except Exception as e:
+            log.warning("Приглашение к идее: не доставлено %s: %s", uid, e)
+    inc("idea_broadcast")
+    return ok, len(ids)
+
+
+@router.message(Command("ideas_here"))
+async def ideas_here(m: Message):
+    """Админ отправляет эту команду в группе — бот запоминает её как чат для идей."""
+    if not is_admin(m.from_user):
+        return
+    if m.chat.type == "private":
+        return await m.answer("Эту команду нужно отправить в группе: создай группу, добавь туда бота "
+                              "и напиши в ней /ideas_here")
+    db.kv_set("ideas_chat", m.chat.id)
+    await m.answer("✅ Готово! Идеи от пользователей будут приходить сюда.")
+
+
+@router.callback_query(F.data == "idea:new")
+async def idea_new(cb: CallbackQuery, bot: Bot):
+    uid = cb.from_user.id
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✖️ Отмена", callback_data="idea:cancel")
+    msg = await bot.send_message(uid, "✍️ <b>Напиши свою идею</b> одним сообщением — я передам её администрации.",
+                                 reply_markup=kb.as_markup(), parse_mode="HTML")
+    remember_ui(uid, msg)
+    S.idea_wait[uid] = time.time()
+    await cb.answer()
+
+
+@router.callback_query(F.data == "idea:cancel")
+async def idea_cancel(cb: CallbackQuery):
+    S.idea_wait.pop(cb.from_user.id, None)
+    try:
+        await cb.message.delete()
+    except Exception:
+        pass
+    await cb.answer("Отменено")
+
+
+def _waiting_idea(m: Message) -> bool:
+    ts = S.idea_wait.get(m.from_user.id)
+    return bool(ts) and time.time() - ts < IDEA_WAIT_SEC
+
+
+@router.message(F.text, F.chat.type == "private", ~F.text.startswith("/"), _waiting_idea)
+async def idea_text(m: Message, bot: Bot):
+    u, text = m.from_user, m.text.strip()
+    chat = ideas_chat()
+    if not chat:
+        S.idea_wait.pop(u.id, None)
+        return await m.answer("😕 Приём идей сейчас недоступен, попробуй позже.")
+    if len(text) > IDEA_MAX_LEN:
+        return await m.answer(f"Слишком длинно ({len(text)} симв.). Сократи до {IDEA_MAX_LEN} и отправь ещё раз.")
+    cls = S.users.get(u.id)
+    who = f'<a href="tg://user?id={u.id}">{html.escape(u.full_name or "без имени")}</a>'
+    if u.username:
+        who += f" (@{html.escape(u.username)})"
+    try:
+        await safe_call(bot.send_message, chat,
+                        f"💡 <b>Новая идея</b>\n\n{html.escape(text)}\n\n"
+                        f"👤 {who}\n🎓 Класс: {html.escape(cls) if cls else 'не выбран'}\n🆔 <code>{u.id}</code>",
+                        parse_mode="HTML")
+    except Exception as e:
+        log.warning("Не удалось отправить идею в чат %s: %s", chat, e)
+        return await m.answer("😕 Не получилось отправить идею. Попробуй ещё раз чуть позже.")
+    inc("ideas")
+    await send_ui(bot, u.id, "✅ <b>Спасибо!</b> Твоя идея отправлена 🙌", parse_mode="HTML")
 
 
 @router.message(F.text, F.chat.type == "private")
