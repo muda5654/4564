@@ -33,7 +33,11 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 URL = os.getenv("SCHEDULE_URL",
                 "https://school34-ku.ru/raspisanie-urokov-grafik-konsultatsij/godovoj-kalendarnyj-uchebnyj-grafik-2")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))  # секунды (5 минут)
-BACKUP_HOURS = float(os.getenv("BACKUP_HOURS", "24"))     # как часто слать копию БД админу (0 — выключить)
+# Куда слать и где закреплять копию БД. Лучше отдельная приватная группа/канал, где бот — админ.
+# Если не задано — копии идут админу в личку.
+BACKUP_CHAT = int(os.getenv("BACKUP_CHAT_ID") or ADMIN_ID)
+# Как часто слать копию (0 — выключить). В отдельный чат — каждый час, в личку админу — раз в сутки.
+BACKUP_HOURS = float(os.getenv("BACKUP_HOURS", "1" if os.getenv("BACKUP_CHAT_ID") else "24"))
 IDEAS_CHAT_ENV = os.getenv("IDEAS_CHAT_ID")                # (необязательно) id группы для идей; обычно задаётся командой /ideas_here
 IDEA_WAIT_SEC = 600                                       # сколько ждём текст идеи после нажатия кнопки
 IDEA_MAX_LEN = 2000
@@ -113,6 +117,8 @@ class S:  # рабочая копия в памяти; всё важное ду�
     last_error = None
     ui_messages = {}          # user_id -> set(message_id)
     menu_msg = {}             # user_id -> id сообщения, на котором висит меню-клавиатура
+    backup_pin = None         # id закреплённого сообщения с последней копией БД
+    backup_mark = None        # db.changes() на момент последней копии
     idea_wait = {}            # user_id -> время, когда нажал «Подать идею» (ждём от него текст)
 
 
@@ -825,23 +831,84 @@ async def send_db(bot: Bot, chat_id: int, caption: str):
         await asyncio.to_thread(db.export_to, path)
         data = Path(path).read_bytes()
     name = f"bot_{now_local():%Y-%m-%d_%H-%M}.db"
-    await safe_call(bot.send_document, chat_id, BufferedInputFile(data, name), caption=caption)
+    return await safe_call(bot.send_document, chat_id, BufferedInputFile(data, name), caption=caption)
+
+
+async def backup_once(bot: Bot):
+    """Шлёт копию БД в BACKUP_CHAT и закрепляет её (по закрепу бот находит копию после стирания диска)."""
+    msg = await send_db(bot, BACKUP_CHAT,
+                        "🗓 Автоматическая копия БД. Бот сам восстановит её из закрепа, если хостинг сотрёт диск.")
+    try:
+        await bot.pin_chat_message(BACKUP_CHAT, msg.message_id, disable_notification=True)
+        old, S.backup_pin = S.backup_pin, msg.message_id
+        if old and old != msg.message_id:
+            try:
+                await bot.unpin_chat_message(BACKUP_CHAT, old)
+                await bot.delete_message(BACKUP_CHAT, old)  # чтобы не копились старые файлы
+            except Exception:
+                pass
+    except Exception as e:
+        log.warning("Не удалось закрепить копию БД (авто-восстановление не сработает): %s", e)
+    S.backup_mark = db.changes()
+    db.kv_set("last_backup", time.time())
 
 
 async def backup_loop(bot: Bot):
-    """Раз в BACKUP_HOURS часов присылает админу копию БД — на случай, если хостинг сотрёт диск."""
+    """Периодически присылает копию БД — на случай, если хостинг сотрёт диск."""
     if BACKUP_HOURS <= 0:
         return
     interval = BACKUP_HOURS * 3600
     while True:
         wait = max(60.0, db.kv_get("last_backup", 0) + interval - time.time())
         await asyncio.sleep(wait)
+        if not S.known:  # база пустая (диск стёрт, а восстановить не вышло) — не затираем хорошую копию пустой
+            continue
+        if S.backup_mark is not None and db.changes() == S.backup_mark:
+            continue  # с прошлой копии ничего не менялось
         try:
-            await send_db(bot, ADMIN_ID, "🗓 Автоматическая копия БД. Чтобы восстановить — пришли этот файл боту.")
-            db.kv_set("last_backup", time.time())
+            await backup_once(bot)
         except Exception:
             log.exception("Не удалось отправить автокопию БД")
-            db.kv_set("last_backup", time.time() - interval + 3600)  # повтор через час
+            db.kv_set("last_backup", time.time() - interval + 600)  # повтор через 10 минут
+
+
+async def auto_restore(bot: Bot):
+    """Если после запуска база пустая (хостинг стёр диск) — достаёт копию из закрепа BACKUP_CHAT."""
+    if S.known:
+        return  # база на месте; первая копия с закрепом уйдёт сама через минуту после запуска
+    try:
+        info = await bot.get_chat(BACKUP_CHAT)
+        pm = info.pinned_message
+        doc = pm.document if pm else None
+        if not doc:
+            log.info("База пустая, но закреплённой копии в чате %s нет — стартуем с нуля", BACKUP_CHAT)
+            return
+        if (doc.file_size or 0) > MAX_DB_SIZE:
+            raise ValueError("копия слишком большая для скачивания ботом")
+        buf = io.BytesIO()
+        await bot.download(doc, destination=buf)
+        raw = buf.getvalue()
+        if raw[:16] != db.SQLITE_MAGIC:
+            raise ValueError("закреплённый файл — не база SQLite")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "auto.db")
+            Path(path).write_bytes(raw)
+            copied = await asyncio.to_thread(db.import_from, path)
+        reload_state()
+        S.backup_pin = pm.message_id
+        S.backup_mark = db.changes()
+        when = pm.date.astimezone(TZ).strftime("%d.%m %H:%M")
+        log.info("База восстановлена из закрепа (копия от %s): %s", when, copied)
+        await bot.send_message(ADMIN_ID, f"♻️ <b>Хостинг стёр базу — я восстановил её сам</b> из копии от {when}.\n"
+                               f"Пользователей: {len(S.known)} · с классом: {len(S.users)}\n"
+                               "Всё, что изменилось после этой копии, могло потеряться.", parse_mode="HTML")
+    except Exception as e:
+        log.exception("Авто-восстановление БД не удалось")
+        try:
+            await bot.send_message(ADMIN_ID, f"⚠️ База пустая, а восстановить из закрепа не вышло: {e}\n"
+                                   "Пришли файл .db вручную.")
+        except Exception:
+            pass
 
 
 async def restore_db(m: Message, bot: Bot, raw: bytes):
@@ -1143,6 +1210,7 @@ async def main():
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
     await health_server()
+    await auto_restore(bot)
     tasks = [asyncio.create_task(poll_loop(bot)), asyncio.create_task(backup_loop(bot))]
     try:
         await dp.start_polling(bot)
