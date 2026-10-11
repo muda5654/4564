@@ -45,6 +45,11 @@ def _migrate():
         _conn.execute("ALTER TABLE users ADD COLUMN name TEXT")                              # имя в Telegram
 
 
+def changes() -> int:
+    """Сколько изменений сделано в базе с момента запуска (растёт при любой записи)."""
+    return _conn.total_changes
+
+
 def _run(sql, args=()):
     with _lock:
         _conn.execute(sql, args)
