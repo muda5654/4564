@@ -1,3 +1,12 @@
+"""Расписание: парсинг сайта (в том числе несколько расписаний на одной странице),
+файл от админа, слияние расписаний на разные даты и текстовый вывод.
+
+Формат одного расписания везде одинаковый:
+    {"key": "2026-11-14", "date": "Расписание уроков на 14 ноября",
+     "classes": {"9а": [{"n": 1, "subject": "Физика 306", "time": "8.30-9.15"}, ...]}}
+У «опубликованного» расписания ещё может быть "dates": {класс: подпись даты} — когда у разных
+классов разные даты (например, 5–8 классы на 14-е, а 9–11 на 16-е).
+"""
 import hashlib
 import io
 import html as html_lib
@@ -21,6 +30,7 @@ _MONTHS = [("янв", 1), ("фев", 2), ("мар", 3), ("апр", 4), ("мая"
 _MONTH_ALT = "|".join(p for p, _ in _MONTHS)
 
 
+@lru_cache(maxsize=4096)
 def norm_class(text: str):
     """'5 а' / '5a' / '11а гуманитарный профиль' -> '5а' / '11а гуманитарный профиль'. Не класс -> None."""
     t = " ".join(text.split()).translate(LAT2CYR).lower()
@@ -479,8 +489,18 @@ def _gradient(w: int, h: int, top, bottom, horizontal: bool = False) -> Image.Im
     return img
 
 
+@lru_cache(maxsize=4)
+def _header(dark: bool, w: int, h: int):
+    """Градиентная шапка со скруглёнными углами: (картинка, маска). Одинакова у всех карточек темы — считаем один раз."""
+    th = _THEMES[dark]
+    head = _gradient(w, h, *th["head"], horizontal=th["horizontal"])
+    mask = Image.new("L", head.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, head.width - 1, head.height - 1], radius=_px(36), fill=255)
+    return head, mask
+
+
 def render_image(cls: str, date: str, lessons: list, dark: bool = False, live=None, times: dict = None) -> bytes:
-    """Карточка расписания класса -> PNG (bytes).
+    """Карточка расписания класса -> JPEG (bytes).
     dark  — тёмная тема;
     live  — результат live_lesson(): текущий урок заливается цветом, следующий выделяется рамкой;
     times — {номер урока: '8:30–9:15'}: подставляется, если на сайте времени нет."""
@@ -495,9 +515,7 @@ def render_image(cls: str, date: str, lessons: list, dark: bool = False, live=No
     img = Image.new("RGB", (_px(W), _px(H)), th["bg"])
 
     # шапка
-    head = _gradient(_px(W - 2 * PAD), _px(HEAD), *th["head"], horizontal=th["horizontal"])
-    mask = Image.new("L", head.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, head.width - 1, head.height - 1], radius=_px(36), fill=255)
+    head, mask = _header(bool(dark), _px(W - 2 * PAD), _px(HEAD))
     img.paste(head, (_px(PAD), _px(PAD)), mask)
     d = ImageDraw.Draw(img)
 
@@ -566,7 +584,8 @@ def render_image(cls: str, date: str, lessons: list, dark: bool = False, live=No
         y += ROW + GAP
 
     d.text((_px(W // 2), _px(H - 44)), FOOTER, font=_font(22), fill=th["foot"], anchor="mm")
-    img = img.resize((W, H), Image.LANCZOS)
+    img = img.reduce(SS)  # ровно в SS раз меньше: усреднение блоков (это и есть суперсэмплинг), в разы быстрее LANCZOS
     buf = io.BytesIO()
-    img.save(buf, "PNG", optimize=True)
+    # JPEG кодируется в десятки раз быстрее PNG(optimize) и весит меньше; Telegram всё равно пережимает фото в JPEG.
+    img.save(buf, "JPEG", quality=92, subsampling=0)
     return buf.getvalue()
