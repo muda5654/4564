@@ -1,3 +1,5 @@
+"""Хранилище на SQLite: пользователи, их классы, статистика и настройки бота
+переживают перезапуск. Только стандартная библиотека, ничего ставить не нужно."""
 import json
 import os
 import sqlite3
@@ -134,14 +136,19 @@ def kv_items(prefix):
 
 # ---------- выгрузка / загрузка всей базы ----------
 def export_to(path):
-    """Консистентная копия живой базы в один файл (без -wal/-shm)."""
-    with _lock:
+    """Консистентная копия живой базы в один файл (без -wal/-shm).
+    Копируем через отдельное соединение, а не под общим _lock: в режиме WAL чтение не мешает записи, поэтому бот
+    не замирает на время копирования (раньше любая запись в БД ждала, пока скопируется вся база)."""
+    src = sqlite3.connect(DB_PATH, timeout=30)
+    try:
         dst = sqlite3.connect(path)
         try:
-            _conn.backup(dst)
+            src.backup(dst)
             dst.execute("PRAGMA journal_mode=DELETE")
         finally:
             dst.close()
+    finally:
+        src.close()
 
 
 def check_file(path):
