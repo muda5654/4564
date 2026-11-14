@@ -23,11 +23,11 @@ from aiohttp import web
 import db
 from schedule import (class_date, class_hash, class_sort_key, find_conflicts, format_all, format_text,
                       grade_of, grades_range, load_file_schedule, merge_schedules, norm_class,
-                      parse_date, parse_site, render_image, short_date, visible)
+                      live_lesson, parse_date, parse_site, render_image, short_date, visible)
 
 
 # ==========================================================================
-# Настройки: переменные окружения, констаынты, кнопки, звонки
+# Настройки: переменные окружения, константы, кнопки, звонки
 # ==========================================================================
 
 try:
@@ -141,7 +141,7 @@ class S:
     mode = "site"             # "site" | "file"
     maintenance = False       # тех. работы
     users = {}                # user_id -> класс
-    prefs = {}                # user_id -> {"notify": 0/1, "notify_img": 0/1}
+    prefs = {}                # user_id -> {"notify": 0/1, "notify_img": 0/1, "theme": 0/1}
     seen = {}                 # user_id -> хэш расписания, которое он уже получил
     known = {}                # user_id -> {"first", "last", "username", "name"} (без админа)
     archive = {}              # 'YYYY-MM-DD' -> {"date", "classes"} (хранится 2 недели)
@@ -156,7 +156,7 @@ class S:
     idea_wait = {}            # user_id -> время нажатия «Подать идею»
 
 
-PREF_DEFAULTS = {"notify": 1, "notify_img": 0}
+PREF_DEFAULTS = {"notify": 1, "notify_img": 0, "theme": 0}   # theme: 0 светлая, 1 тёмная
 
 
 # ---------- загрузка ----------
@@ -485,7 +485,8 @@ def settings_text(uid) -> str:
     return ("⚙️ <b>Настройки</b>\n\n"
             f"🎓 Класс: <b>{html.escape(cls) if cls else 'не выбран'}</b>\n"
             f"🔔 Уведомления: <b>{'включены' if pref(uid, 'notify') else 'выключены'}</b>\n"
-            f"📨 Уведомления приходят: <b>{'картинкой' if pref(uid, 'notify_img') else 'текстом'}</b>\n\n"
+            f"📨 Уведомления приходят: <b>{'картинкой' if pref(uid, 'notify_img') else 'текстом'}</b>\n"
+            f"🎨 Тема картинки: <b>{'тёмная' if pref(uid, 'theme') else 'светлая'}</b>\n\n"
             "📣 <i>Важные сообщения от администрации отключить нельзя.</i>")
 
 
@@ -497,7 +498,10 @@ def settings_kb(uid):
               callback_data="s:notify")
     kb.button(text=("" if img else "✅ ") + "📝 Текстом", callback_data="s:fmt_text")
     kb.button(text=("✅ " if img else "") + "🖼 Картинкой", callback_data="s:fmt_img")
-    kb.adjust(1, 1, 2)
+    dark = pref(uid, "theme")
+    kb.button(text=("" if dark else "✅ ") + "☀️ Светлая", callback_data="s:theme_light")
+    kb.button(text=("✅ " if dark else "") + "🌙 Тёмная", callback_data="s:theme_dark")
+    kb.adjust(1, 1, 2, 2)
     return kb.as_markup()
 
 
@@ -585,6 +589,19 @@ def countdown_text(cls: str) -> str:
                 + format_text(cls, class_date(nsch, cls), nl))
     return (f"{head}{intro}\n\nРасписание на завтра ещё не опубликовано — "
             f"как только оно появится, я пришлю уведомление 🔔")
+
+
+def render_for(uid: int, cls: str, date: str, lessons: list) -> bytes:
+    """Картинка расписания для конкретного ученика: его тема, время уроков из расписания звонков
+    и подсветка текущего урока (только если это расписание на сегодня)."""
+    now = now_local()
+    day = parse_date(date, now.date())
+    bells = bells_for(day or now.date())
+    times = {i: f"{a.replace('.', ':')}–{b.replace('.', ':')}" for i, (a, b) in enumerate(bells, 1)}
+    live = None
+    if day == now.date():
+        live = live_lesson(lessons, [(_min(a), _min(b)) for a, b in bells], now.hour * 60 + now.minute)
+    return render_image(cls, date, lessons, dark=bool(pref(uid, "theme")), live=live, times=times)
 
 
 # ==========================================================================
@@ -720,7 +737,7 @@ async def notify_changes(bot: Bot):
             continue
         try:
             if pref(uid, "notify_img"):
-                png = await asyncio.to_thread(render_image, cls, date, lessons)
+                png = await asyncio.to_thread(render_for, uid, cls, date, lessons)
                 await safe_call(bot.send_photo, uid, BufferedInputFile(png, "schedule.png"),
                                 caption=f"🔔 <b>Расписание обновилось!</b>\n📅 {html.escape(short_date(date))}",
                                 parse_mode="HTML")
@@ -936,6 +953,10 @@ async def settings_cb(cb: CallbackQuery):
         set_pref(uid, "notify_img", False)
     elif act == "fmt_img":
         set_pref(uid, "notify_img", True)
+    elif act == "theme_light":
+        set_pref(uid, "theme", False)
+    elif act == "theme_dark":
+        set_pref(uid, "theme", True)
     elif act == "fmt":  # кнопка из старых сообщений
         set_pref(uid, "notify_img", not pref(uid, "notify_img"))
     await safe_edit(cb, settings_text(uid), settings_kb(uid))
@@ -953,7 +974,7 @@ async def send_schedule(m: Message, bot: Bot, as_image: bool):
     mark_seen(uid)
     inc("image" if as_image else "text")
     if as_image:
-        png = await asyncio.to_thread(render_image, cls, date, lessons)
+        png = await asyncio.to_thread(render_for, uid, cls, date, lessons)
         await send_ui_photo(bot, uid, BufferedInputFile(png, "schedule.png"),
                             caption=f"🖼 <b>Расписание {html.escape(cls)}</b>", parse_mode="HTML")
     else:
