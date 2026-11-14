@@ -1,3 +1,11 @@
+"""Школьный бот №34: расписание уроков с сайта школы.
+Запуск: python bot.py   (переменные окружения — в .env, образец в .env.example)
+
+Проект из трёх файлов:
+  bot.py       — всё, что связано с Telegram: настройки, состояние, интерфейс, обработчики, запуск
+  schedule.py  — парсинг сайта, слияние расписаний, текстовый вывод и картинка (без aiogram)
+  db.py        — SQLite
+"""
 import asyncio
 import hashlib
 import html
@@ -6,8 +14,9 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -52,7 +61,10 @@ except ValueError:
 
 URL = os.getenv("SCHEDULE_URL",
                 "https://school34-ku.ru/raspisanie-urokov-grafik-konsultatsij/godovoj-kalendarnyj-uchebnyj-grafik-2")
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))          # как часто смотреть сайт, сек
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))           # как часто смотреть сайт, сек (страница не менялась — разбор пропускается)
+BROADCAST_RATE = float(os.getenv("BROADCAST_RATE", "25"))         # сообщений в секунду при рассылке (лимит Telegram — около 30)
+IMG_CACHE_MAX = 256                                               # сколько готовых картинок держим в памяти
+PHOTO_IDS_MAX = 2000                                              # сколько file_id картинок помним
 PICK_REMIND_SEC = int(os.getenv("PICK_REMIND_MIN", "120")) * 60   # как часто напоминать админу про выбор даты
 
 # Куда слать и где закреплять копию БД. Лучше отдельная приватная группа, где бот — админ.
@@ -149,6 +161,7 @@ class S:
     started = time.time()
     last_check = None
     last_error = None
+    page_sig = None          # отпечаток последней разобранной страницы сайта (None — разбирать заново)
     ui_messages = {}          # user_id -> set(message_id) «экранов» бота, которые стираем при переходе
     menu_msg = {}             # user_id -> id сообщения, на котором висит меню-клавиатура
     backup_pin = None         # id закреплённого сообщения с последней копией БД
@@ -183,6 +196,7 @@ def reload_state():
     S.site_choice = db.kv_get("site_choice")
     S.site_prompt = db.kv_get("site_prompt")
     S.archive = db.kv_get("archive", {})
+    S.page_sig = None  # данные в памяти заменились — следующая проверка сайта разберёт страницу заново
     S.ui_messages = {int(k[3:]): set(v) for k, v in db.kv_items("ui:")}
     old_ui = db.kv_get("ui_messages")  # миграция со старого формата (один большой JSON)
     if old_ui:
@@ -358,21 +372,33 @@ async def safe_edit(cb: CallbackQuery, text: str, kb=None):
 
 
 # ---------- экраны ----------
-async def forget_ui(uid: int, bot: Bot):
-    """Удаляет старые сообщения-интерфейсы бота пользователя."""
+def _take_ui(uid: int) -> list:
+    """Забирает из памяти и БД список старых «экранов» пользователя; удалить их — отдельный шаг (_delete_ui)."""
     S.idea_wait.pop(uid, None)  # ушёл в другой раздел — больше не ждём от него идею
     ids = list(S.ui_messages.get(uid, set()))
-    if not ids:
-        return
-    for mid in ids:
+    if ids:
+        S.ui_messages.pop(uid, None)
+        db.kv_set(f"ui:{uid}", None)
+    return ids
+
+
+async def _delete_ui(bot: Bot, uid: int, ids: list):
+    """Удаляет сообщения одновременно, а не по одному."""
+    async def one(mid):
         try:
             await bot.delete_message(uid, mid)
         except TelegramBadRequest:
             pass
         except Exception as e:
             log.debug("Не удалось удалить UI-сообщение %s/%s: %s", uid, mid, e)
-    S.ui_messages.pop(uid, None)
-    db.kv_set(f"ui:{uid}", None)
+
+    if ids:
+        await asyncio.gather(*(one(mid) for mid in ids))
+
+
+async def forget_ui(uid: int, bot: Bot):
+    """Удаляет старые сообщения-интерфейсы бота пользователя."""
+    await _delete_ui(bot, uid, _take_ui(uid))
 
 
 def remember_ui(uid: int, message: Message):
@@ -380,23 +406,30 @@ def remember_ui(uid: int, message: Message):
     db.kv_set(f"ui:{uid}", sorted(S.ui_messages[uid]))
 
 
+async def _swap_ui(bot: Bot, uid: int, send, remember: bool = True):
+    """Показывает новый экран и убирает предыдущий. Новый уходит ПЕРВЫМ — пользователь ждёт только его,
+    а старые сообщения удаляются уже после и параллельно."""
+    old = _take_ui(uid)
+    try:
+        msg = await send()
+        if remember:
+            remember_ui(uid, msg)
+        return msg
+    finally:
+        await _delete_ui(bot, uid, old)
+
+
 async def send_ui(bot: Bot, uid: int, text: str, **kwargs):
     """Показывает новый экран и автоматически убирает предыдущий."""
-    await forget_ui(uid, bot)
-    msg = await bot.send_message(uid, text, **kwargs)
     # Сообщение, к которому привязано меню-клавиатура, удалять нельзя: клиент Telegram (особенно ПК)
     # убирает кнопки вместе с ним. Поэтому такие сообщения не попадают в список «старых экранов».
-    if not isinstance(kwargs.get("reply_markup"), ReplyKeyboardMarkup):
-        remember_ui(uid, msg)
-    return msg
+    keep = isinstance(kwargs.get("reply_markup"), ReplyKeyboardMarkup)
+    return await _swap_ui(bot, uid, lambda: bot.send_message(uid, text, **kwargs), remember=not keep)
 
 
 async def send_ui_photo(bot: Bot, uid: int, photo, **kwargs):
     """Показывает новый экран-картинку вместо старого."""
-    await forget_ui(uid, bot)
-    msg = await bot.send_photo(uid, photo, **kwargs)
-    remember_ui(uid, msg)
-    return msg
+    return await _swap_ui(bot, uid, lambda: bot.send_photo(uid, photo, **kwargs))
 
 
 async def send_menu(bot: Bot, user, text: str, forget: bool = False):
@@ -591,17 +624,94 @@ def countdown_text(cls: str) -> str:
             f"как только оно появится, я пришлю уведомление 🔔")
 
 
-def render_for(uid: int, cls: str, date: str, lessons: list) -> bytes:
-    """Картинка расписания для конкретного ученика: его тема, время уроков из расписания звонков
-    и подсветка текущего урока (только если это расписание на сегодня)."""
+_img_cache = OrderedDict()    # ключ картинки -> готовые JPEG-байты
+_img_lock = threading.Lock()  # render_for вызывается из потоков
+_photo_ids = OrderedDict()    # ключ картинки -> file_id в Telegram: повторная отправка без загрузки файла
+_photo_pending = {}           # ключ -> Future: кто-то уже рисует и грузит такую же картинку
+
+
+def _image_plan(uid: int, cls: str, date: str, lessons: list):
+    """Всё, от чего зависит вид картинки -> (ключ для кэша, тёмная ли тема, подсветка урока, звонки)."""
     now = now_local()
     day = parse_date(date, now.date())
     bells = bells_for(day or now.date())
-    times = {i: f"{a.replace('.', ':')}–{b.replace('.', ':')}" for i, (a, b) in enumerate(bells, 1)}
     live = None
     if day == now.date():
         live = live_lesson(lessons, [(_min(a), _min(b)) for a, b in bells], now.hour * 60 + now.minute)
-    return render_image(cls, date, lessons, dark=bool(pref(uid, "theme")), live=live, times=times)
+    dark = bool(pref(uid, "theme"))
+    return (cls, class_hash(date, lessons), dark, live, bells is BELLS_SAT), dark, live, bells
+
+
+def image_key(uid: int, cls: str, date: str, lessons: list):
+    return _image_plan(uid, cls, date, lessons)[0]
+
+
+def render_for(uid: int, cls: str, date: str, lessons: list) -> bytes:
+    """Картинка расписания для конкретного ученика: его тема, время уроков из расписания звонков
+    и подсветка текущего урока (только если это расписание на сегодня).
+    Готовые картинки кэшируются: у всех из одного класса с одной темой она одинаковая."""
+    key, dark, live, bells = _image_plan(uid, cls, date, lessons)
+    with _img_lock:
+        img = _img_cache.get(key)
+        if img is not None:
+            _img_cache.move_to_end(key)
+            return img
+    times = {i: f"{a.replace('.', ':')}–{b.replace('.', ':')}" for i, (a, b) in enumerate(bells, 1)}
+    img = render_image(cls, date, lessons, dark=dark, live=live, times=times)
+    with _img_lock:
+        _img_cache[key] = img
+        while len(_img_cache) > IMG_CACHE_MAX:
+            _img_cache.popitem(last=False)
+    return img
+
+
+def _remember_photo(key, msg):
+    photos = getattr(msg, "photo", None)
+    if photos:
+        _photo_ids[key] = photos[-1].file_id
+        _photo_ids.move_to_end(key)
+        while len(_photo_ids) > PHOTO_IDS_MAX:
+            _photo_ids.popitem(last=False)
+
+
+async def send_schedule_photo(bot: Bot, uid: int, cls: str, date: str, lessons: list, **kwargs):
+    """Отправляет картинку расписания. Первому ученику с такой картинкой — рисуем и загружаем; всем следующим
+    (и тем, кто попросил одновременно с ним) шлём по file_id: без рисования и без загрузки файла."""
+    key = image_key(uid, cls, date, lessons)
+    for _ in range(3):
+        fid = _photo_ids.get(key)
+        if fid is None:
+            pending = _photo_pending.get(key)
+            if pending is None:
+                break                                  # такой картинки ещё нет и никто её не делает — делаем сами
+            fid = await asyncio.shield(pending)        # ждём того, кто уже делает и грузит такую же
+            if fid is None:
+                continue                               # у него не вышло (например, заблокировал бота) — пробуем сами
+        try:
+            return await safe_call(bot.send_photo, uid, fid, **kwargs)
+        except TelegramBadRequest as e:
+            if "file" not in str(e).lower():
+                raise
+            _photo_ids.pop(key, None)                  # file_id не подошёл — загрузим файл заново
+    leader = key not in _photo_pending
+    pending = asyncio.get_running_loop().create_future()
+    if leader:
+        _photo_pending[key] = pending
+    try:
+        img = await asyncio.to_thread(render_for, uid, cls, date, lessons)
+        msg = await safe_call(bot.send_photo, uid, BufferedInputFile(img, "schedule.jpg"), **kwargs)
+        _remember_photo(key, msg)
+        return msg
+    finally:
+        if leader:
+            _photo_pending.pop(key, None)
+            pending.set_result(_photo_ids.get(key))    # ждущие получат file_id (или None, если не вышло)
+
+
+def warm_up():
+    """Прогрев на старте: шрифты и шапки загружаются при первой картинке — пусть это будет не первый ученик."""
+    for dark in (False, True):
+        render_image("5а", "Расписание", [{"n": 1, "subject": "Алгебра", "time": ""}], dark=dark)
 
 
 # ==========================================================================
@@ -609,17 +719,30 @@ def render_for(uid: int, cls: str, date: str, lessons: list) -> bytes:
 # ==========================================================================
 
 # ---------- загрузка сайта ----------
+_http = None
+
+
+def http_session():
+    """Одна сессия на весь запуск: соединение с сайтом переиспользуется, а не открывается заново при каждой проверке."""
+    global _http
+    if _http is None or _http.closed:
+        _http = aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0 (compatible; SchoolScheduleBot/1.0)"},
+                                      timeout=aiohttp.ClientTimeout(total=25))
+    return _http
+
+
 async def fetch_site():
     try:
-        async with aiohttp.ClientSession(
-            headers={"User-Agent": "Mozilla/5.0 (compatible; SchoolScheduleBot/1.0)"},
-            timeout=aiohttp.ClientTimeout(total=25),
-        ) as s:
-            async with s.get(URL) as r:
-                r.raise_for_status()
-                page = await r.text(errors="replace")
-        schedules = await asyncio.to_thread(parse_site, page, now_local().date())
-        set_site_schedules(schedules)
+        async with http_session().get(URL) as r:
+            r.raise_for_status()
+            page = await r.text(errors="replace")
+        today = now_local().date()
+        # дата — часть отпечатка: у дат без года год выбирается по сегодняшнему дню, так что со сменой дня разбираем заново
+        sig = hashlib.md5(page.encode("utf-8", "replace")).hexdigest() + today.isoformat()
+        if sig != S.page_sig or not S.site_all:  # страница не менялась — разбирать нечего
+            schedules = await asyncio.to_thread(parse_site, page, today)
+            set_site_schedules(schedules)
+            S.page_sig = sig
         S.last_error = None
     except Exception as e:
         S.last_error = f"{type(e).__name__}: {e}"
@@ -713,44 +836,88 @@ def mark_seen(uid):
         db.save_seen(uid, S.seen[uid])
 
 
+class _Pace:
+    """Не чаще `rate` стартов в секунду: у Telegram лимит на рассылку — около 30 сообщений в секунду."""
+
+    def __init__(self, rate: float):
+        self.step, self.next = 1.0 / rate, 0.0
+
+    async def wait(self):
+        now = time.monotonic()
+        start = max(now, self.next)
+        self.next = start + self.step
+        if start > now:
+            await asyncio.sleep(start - now)
+
+
+async def fan_out(items, worker, workers: int = 20) -> list:
+    """Запускает `await worker(item)` для всех items одновременно (до `workers` штук), но не чаще BROADCAST_RATE
+    стартов в секунду. Результаты — в порядке items; упавший воркер даёт None."""
+    pace, sem = _Pace(BROADCAST_RATE), asyncio.Semaphore(workers)
+
+    async def run(item):
+        async with sem:
+            await pace.wait()
+            try:
+                return await worker(item)
+            except Exception:
+                log.exception("Сбой при параллельной отправке")
+                return None
+
+    return await asyncio.gather(*(run(i) for i in items))
+
+
+async def _notify_one(bot: Bot, uid: int, cls: str, date: str, lessons: list, h: str):
+    if S.seen.get(uid) == h:  # пока стояли в очереди, уже получил (параллельный запуск проверки)
+        return
+    S.seen[uid] = h  # даже при ошибке, чтобы не слать повторно каждую проверку
+    db.save_seen(uid, h)
+    if not pref(uid, "notify"):  # уведомления выключены — просто помечаем «получено»
+        return
+    try:
+        if pref(uid, "notify_img"):
+            await send_schedule_photo(bot, uid, cls, date, lessons,
+                                      caption=f"🔔 <b>Расписание обновилось!</b>\n📅 {html.escape(short_date(date))}",
+                                      parse_mode="HTML")
+        else:
+            await safe_call(bot.send_message, uid,
+                            "🔔 <b>Расписание обновилось!</b>\n\n" + format_text(cls, date, lessons),
+                            parse_mode="HTML")
+        inc("notified")
+    except TelegramForbiddenError:
+        log.info("Пользователь %s заблокировал бота — уведомление пропущено", uid)
+    except Exception as e:
+        log.warning("Не отправлено %s: %s", uid, e)
+
+
 async def notify_changes(bot: Bot):
     """Шлёт обновления тем, у кого расписание класса изменилось. На тех. работах молчит —
-    пользователи получат всё после их отключения."""
+    пользователи получат всё после их отключения. Отправка идёт параллельно (в рамках лимита Telegram)."""
     if S.maintenance:
         return
     sch = current()
+    per_class = {}  # класс -> (дата, уроки, хэш): считаем один раз на класс, а не на каждого ученика
+    todo = []
     for uid, cls in list(S.users.items()):
-        lessons = sch["classes"].get(cls)
-        if lessons is None:
+        if cls not in per_class:
+            lessons = sch["classes"].get(cls)
+            date = class_date(sch, cls) if lessons is not None else None
+            per_class[cls] = None if lessons is None else (date, lessons, class_hash(date, lessons))
+        info = per_class[cls]
+        if info is None:
             continue
-        date = class_date(sch, cls)
-        h = class_hash(date, lessons)
+        date, lessons, h = info
         if uid not in S.seen:
             S.seen[uid] = h
             db.save_seen(uid, h)
-            continue
-        if S.seen[uid] == h:
-            continue
-        S.seen[uid] = h  # даже при ошибке, чтобы не слать повторно каждые 5 минут
-        db.save_seen(uid, h)
-        if not pref(uid, "notify"):  # уведомления выключены — просто помечаем «получено»
-            continue
-        try:
-            if pref(uid, "notify_img"):
-                png = await asyncio.to_thread(render_for, uid, cls, date, lessons)
-                await safe_call(bot.send_photo, uid, BufferedInputFile(png, "schedule.png"),
-                                caption=f"🔔 <b>Расписание обновилось!</b>\n📅 {html.escape(short_date(date))}",
-                                parse_mode="HTML")
-            else:
-                await safe_call(bot.send_message, uid,
-                                "🔔 <b>Расписание обновилось!</b>\n\n" + format_text(cls, date, lessons),
-                                parse_mode="HTML")
-            inc("notified")
-            await asyncio.sleep(0.05)
-        except TelegramForbiddenError:
-            log.info("Пользователь %s заблокировал бота — уведомление пропущено", uid)
-        except Exception as e:
-            log.warning("Не отправлено %s: %s", uid, e)
+        elif S.seen[uid] != h:
+            if pref(uid, "notify"):
+                todo.append((uid, cls, date, lessons, h))
+            else:  # уведомления выключены — просто помечаем «получено»
+                S.seen[uid] = h
+                db.save_seen(uid, h)
+    if todo:
+        await fan_out(todo, lambda t: _notify_one(bot, *t))
 
 
 async def refresh(bot: Bot):
@@ -906,9 +1073,8 @@ async def start(m: Message, bot: Bot):
 @user_router.callback_query(F.data.startswith("g:"))
 async def pick_grade(cb: CallbackQuery):
     g = int(cb.data[2:])
-    await safe_edit(cb, f"🎓 <b>{g} классы</b>\nВыбери свой класс:", classes_kb(g))
     remember_ui(cb.from_user.id, cb.message)
-    await cb.answer()
+    await asyncio.gather(safe_edit(cb, f"🎓 <b>{g} классы</b>\nВыбери свой класс:", classes_kb(g)), cb.answer())
 
 
 @user_router.callback_query(F.data.startswith("c:"))
@@ -921,17 +1087,16 @@ async def pick_class(cb: CallbackQuery, bot: Bot):
     S.users[uid] = cls
     db.save_class(uid, cls)
     mark_seen(uid)
-    await safe_edit(cb, f"✅ Класс: <b>{html.escape(cls)}</b>")
     remember_ui(uid, cb.message)
-    await send_menu(bot, cb.from_user, "Готово! Выбери раздел ниже 👇")
-    await cb.answer()
+    await asyncio.gather(safe_edit(cb, f"✅ Класс: <b>{html.escape(cls)}</b>"),
+                         send_menu(bot, cb.from_user, "Готово! Выбери раздел ниже 👇"),
+                         cb.answer())
 
 
 @user_router.callback_query(F.data == "chg")
 async def change_cb(cb: CallbackQuery):
-    await safe_edit(cb, "🎓 <b>Выбери параллель:</b>", grades_kb())
     remember_ui(cb.from_user.id, cb.message)
-    await cb.answer()
+    await asyncio.gather(safe_edit(cb, "🎓 <b>Выбери параллель:</b>", grades_kb()), cb.answer())
 
 
 # ---------- настройки ----------
@@ -959,9 +1124,8 @@ async def settings_cb(cb: CallbackQuery):
         set_pref(uid, "theme", True)
     elif act == "fmt":  # кнопка из старых сообщений
         set_pref(uid, "notify_img", not pref(uid, "notify_img"))
-    await safe_edit(cb, settings_text(uid), settings_kb(uid))
     remember_ui(uid, cb.message)
-    await cb.answer("Сохранено")
+    await asyncio.gather(safe_edit(cb, settings_text(uid), settings_kb(uid)), cb.answer("Сохранено"))
 
 
 # ---------- расписание ----------
@@ -974,9 +1138,8 @@ async def send_schedule(m: Message, bot: Bot, as_image: bool):
     mark_seen(uid)
     inc("image" if as_image else "text")
     if as_image:
-        png = await asyncio.to_thread(render_for, uid, cls, date, lessons)
-        await send_ui_photo(bot, uid, BufferedInputFile(png, "schedule.png"),
-                            caption=f"🖼 <b>Расписание {html.escape(cls)}</b>", parse_mode="HTML")
+        await _swap_ui(bot, uid, lambda: send_schedule_photo(
+            bot, uid, cls, date, lessons, caption=f"🖼 <b>Расписание {html.escape(cls)}</b>", parse_mode="HTML"))
     else:
         await send_ui(bot, uid, format_text(cls, date, lessons), parse_mode="HTML")
 
@@ -1239,15 +1402,17 @@ async def say_cmd(m: Message, bot: Bot):
     ids = [u for u in ids if u != ADMIN_ID]
     if not ids:
         return await m.answer("Некому отправлять: такого класса/получателей нет.")
-    ok = 0
-    for uid in ids:
+    body = "📣 <b>Сообщение от администрации</b>\n\n" + html.escape(text)
+
+    async def send(uid):
         try:
-            await safe_call(bot.send_message, uid, "📣 <b>Сообщение от администрации</b>\n\n" + html.escape(text),
-                            parse_mode="HTML")
-            ok += 1
-            await asyncio.sleep(0.05)
+            await safe_call(bot.send_message, uid, body, parse_mode="HTML")
+            return True
         except Exception as e:
             log.warning("Рассылка: не доставлено %s: %s", uid, e)
+            return False
+
+    ok = sum(1 for r in await fan_out(ids, send) if r)
     inc("broadcast")
     await m.answer(f"✅ Доставлено: {ok} из {len(ids)}")
 
@@ -1332,15 +1497,17 @@ def idea_kb():
 async def broadcast_idea(bot: Bot):
     """Шлёт всем пользователям сообщение с кнопкой «Подать идею»."""
     ids = [u for u in S.known if u != ADMIN_ID]
-    ok = 0
-    for uid in ids:
+
+    async def send(uid):
         try:
             await safe_call(bot.send_message, uid, "💡 <b>Есть идея?</b>\n\nНажмите на кнопку снизу, чтобы подать идею 👇",
                             reply_markup=idea_kb(), parse_mode="HTML")
-            ok += 1
-            await asyncio.sleep(0.05)
+            return True
         except Exception as e:
             log.warning("Приглашение к идее: не доставлено %s: %s", uid, e)
+            return False
+
+    ok = sum(1 for r in await fan_out(ids, send) if r)
     inc("idea_broadcast")
     return ok, len(ids)
 
@@ -1613,12 +1780,15 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     await health_server()
     await auto_restore(bot)
+    await asyncio.to_thread(warm_up)
     tasks = [asyncio.create_task(poll_loop(bot)), asyncio.create_task(backup_loop(bot))]
     try:
         await dp.start_polling(bot)
     finally:
         for t in tasks:
             t.cancel()
+        if _http is not None and not _http.closed:
+            await _http.close()
         await bot.session.close()
 
 
