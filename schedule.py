@@ -383,6 +383,9 @@ def format_all(sch: dict, limit: int = 3800) -> list:
 # Картинка с расписанием
 # ==========================================================================
 
+SS = 2  # суперсэмплинг: рисуем в 2× и уменьшаем — края получаются гладкими
+FOOTER = "Расписание Школы №34"
+
 _FONTS = {
     False: ("DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "LiberationSans-Regular.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "arial.ttf", "segoeui.ttf"),
@@ -390,46 +393,113 @@ _FONTS = {
            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf", "arialbd.ttf", "segoeuib.ttf"),
 }
 
-# палитра
-NAVY, BLUE, SKY = (24, 46, 99), (59, 110, 220), (232, 240, 255)
-INK, GREY, LINE = (28, 33, 45), (122, 130, 148), (226, 232, 243)
-BG, CARD = (243, 246, 252), (255, 255, 255)
+# цвета по предмету: (насыщенный, бледный для светлой темы)
+_SUBJECT_COLORS = {
+    "math": ((59, 110, 220), (232, 240, 255)),    # алгебра, геометрия, информатика
+    "lang": ((225, 70, 100), (255, 236, 241)),    # русский, литература
+    "sci": ((22, 163, 110), (225, 247, 238)),     # физика, химия, биология, география
+    "hum": ((217, 138, 20), (255, 243, 222)),     # история, обществознание
+    "fl": ((139, 92, 246), (240, 234, 255)),      # иностранные языки
+    "pe": ((242, 100, 40), (255, 237, 228)),      # физкультура, технология, ОБЖ
+    "other": ((100, 116, 139), (238, 242, 247)),  # всё остальное
+}
+_SUBJECT_WORDS = [
+    ("math", ("алгебр", "геометр", "матем", "информат", "вис", "вероятност")),
+    ("lang", ("русск", "литер", "культура речи", "родн")),
+    ("sci", ("физик", "хим", "биолог", "географ", "астроном")),
+    ("hum", ("истор", "общест", "мхк", "право", "экономик")),
+    ("fl", ("ин. яз", "ин.яз", "англ", "немец", "франц", "иностр")),
+    ("pe", ("физкульт", "физ-ра", "технолог", "обж")),
+]
+BRAND = (59, 110, 220)
+
+_THEMES = {
+    False: dict(bg=(244, 246, 251), head=((59, 110, 220), (24, 46, 99)), horizontal=False,
+                date=(200, 216, 250), foot=(122, 130, 148), ink=(28, 33, 45), halo=.70,
+                win_card=(238, 242, 247), win_badge=(203, 210, 224), win_text=(122, 130, 148)),
+    True: dict(bg=(13, 18, 33), head=((79, 70, 229), (37, 99, 235)), horizontal=True,
+               date=(214, 222, 255), foot=(120, 134, 170), ink=(232, 238, 252), halo=.62,
+               win_card=(24, 31, 52), win_badge=(55, 65, 90), win_text=(130, 140, 165)),
+}
+
+
+def subject_kind(subject: str) -> str:
+    low = subject.lower()
+    for kind, words in _SUBJECT_WORDS:
+        if any(re.search(r"(?<!\w)" + re.escape(w), low) for w in words):
+            return kind
+    return "other"
+
+
+def live_lesson(lessons: list, bells: list, now_min: int):
+    """Какой урок идёт сейчас или будет следующим.
+    bells — [(начало, конец)] в минутах от полуночи, по номерам уроков с 1.
+    -> (номер урока, 'now' | 'next', минут до конца / до начала) или None, если уроки кончились."""
+    nums = sorted({l["n"] for l in visible(lessons) if 1 <= l["n"] <= len(bells)})
+    for n in nums:
+        start, end = bells[n - 1]
+        if start <= now_min < end:
+            return n, "now", end - now_min
+        if now_min < start:
+            return n, "next", start - now_min
+    return None
+
+
+def _fmt_min(m: int) -> str:
+    h, mm = divmod(m, 60)
+    return f"{h} ч {mm} мин" if h else f"{mm} мин"
 
 
 @lru_cache(maxsize=None)
 def _font(size: int, bold: bool = False):
     for name in _FONTS[bold]:
         try:
-            return ImageFont.truetype(name, size)
+            return ImageFont.truetype(name, int(size * SS))
         except OSError:
             continue
     return ImageFont.load_default()
 
 
-def _gradient(w: int, h: int, top, bottom) -> Image.Image:
+def _px(v) -> int:
+    return int(v * SS)
+
+
+def _mix(c, to, k):  # k=0 -> c, k=1 -> to
+    return tuple(round(a + (b - a) * k) for a, b in zip(c, to))
+
+
+def _gradient(w: int, h: int, top, bottom, horizontal: bool = False) -> Image.Image:
     img = Image.new("RGB", (w, h))
     d = ImageDraw.Draw(img)
-    for y in range(h):
-        k = y / max(1, h - 1)
-        d.line([(0, y), (w, y)], fill=tuple(round(a + (b - a) * k) for a, b in zip(top, bottom)))
+    n = w if horizontal else h
+    for i in range(n):
+        k = i / max(1, n - 1)
+        fill = tuple(round(a + (b - a) * k) for a, b in zip(top, bottom))
+        d.line([(i, 0), (i, h)] if horizontal else [(0, i), (w, i)], fill=fill)
     return img
 
 
-def render_image(cls: str, date: str, lessons: list) -> bytes:
-    """Карточка расписания класса -> PNG (bytes)."""
-    rows = [("+" if n == "➕" else n, t, s) for n, t, s in lesson_rows(lessons)] or [("", "", "Занятий нет")]
-    W, PAD, HEAD, ROW, GAP = 1000, 36, 190, 86, 12
-    H = PAD + HEAD + 24 + len(rows) * (ROW + GAP) - GAP + PAD + 44
-    img = Image.new("RGB", (W, H), BG)
+def render_image(cls: str, date: str, lessons: list, dark: bool = False, live=None, times: dict = None) -> bytes:
+    """Карточка расписания класса -> PNG (bytes).
+    dark  — тёмная тема;
+    live  — результат live_lesson(): текущий урок заливается цветом, следующий выделяется рамкой;
+    times — {номер урока: '8:30–9:15'}: подставляется, если на сайте времени нет."""
+    th, times = _THEMES[bool(dark)], times or {}
+    rows = [("+" if n == "➕" else n, t or (times.get(int(n), "") if n.isdigit() else ""), s)
+            for n, t, s in lesson_rows(lessons)] or [("", "", "Занятий нет")]
+    nums = [int(n) for n, _, _ in rows if n.isdigit()]
+    first_n = min(nums) if nums else None
 
-    # шапка с градиентом и скруглением
-    head = _gradient(W - 2 * PAD, HEAD, BLUE, NAVY)
+    W, PAD, HEAD, ROW, GAP = 1000, 36, 180, 92, 12
+    H = PAD + HEAD + 24 + len(rows) * (ROW + GAP) - GAP + 96
+    img = Image.new("RGB", (_px(W), _px(H)), th["bg"])
+
+    # шапка
+    head = _gradient(_px(W - 2 * PAD), _px(HEAD), *th["head"], horizontal=th["horizontal"])
     mask = Image.new("L", head.size, 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, head.width - 1, head.height - 1], radius=36, fill=255)
-    img.paste(head, (PAD, PAD), mask)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, head.width - 1, head.height - 1], radius=_px(36), fill=255)
+    img.paste(head, (_px(PAD), _px(PAD)), mask)
     d = ImageDraw.Draw(img)
-    d.text((PAD + 36, PAD + 30), date, font=_font(30), fill=(200, 216, 250))
-    d.text((PAD + 36, PAD + 78), f"Класс {cls}", font=_font(62, True), fill="white")
 
     def fit(text, font, width):
         if d.textlength(text, font=font) <= width:
@@ -438,29 +508,65 @@ def render_image(cls: str, date: str, lessons: list) -> bytes:
             text = text[:-1]
         return text + "…"
 
+    title, size = f"Класс {cls}", 62
+    while size > 34 and d.textlength(title, font=_font(size, True)) > _px(W - 2 * PAD - 76):
+        size -= 2
+    d.text((_px(PAD + 38), _px(PAD + 28)), fit(date, _font(29), _px(W - 2 * PAD - 76)), font=_font(29), fill=th["date"])
+    d.text((_px(PAD + 38), _px(PAD + 74 + (62 - size) // 2)), title, font=_font(size, True), fill="white")
+
     y = PAD + HEAD + 24
     for n, t, s in rows:
+        cy, right = y + ROW // 2, W - PAD - 28
         is_window = s == WINDOW
-        d.rounded_rectangle([PAD, y, W - PAD, y + ROW], radius=24, fill=CARD, outline=LINE, width=2)
-        # бейдж с номером
-        cx, cy, r = PAD + 54, y + ROW // 2, 28
-        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=LINE if is_window else (BLUE if n not in ("+", "•") else SKY))
-        nf = _font(30, True)
-        d.text((cx, cy), n or "–", font=nf, fill=GREY if is_window else ("white" if n not in ("+", "•") else BLUE), anchor="mm")
+        kind = subject_kind(s)
+        accent = _SUBJECT_COLORS[kind][0]
+        if dark and kind == "other":
+            accent = (96, 130, 200)
+        hl = accent if kind != "other" else BRAND   # цвет подсветки: серым «текущий урок» не выделить
+        cur = nxt = False
+        if live and n == str(live[0]):
+            cur, nxt = live[1] == "now", live[1] == "next"
+
+        card = (th["win_card"] if is_window else
+                _mix(accent, th["bg"], .84) if dark else _SUBJECT_COLORS[kind][1])
+        badge_bg, badge_fg = (th["win_badge"] if is_window else accent), "white"
+        text_c = th["win_text"] if is_window else th["ink"]
+        time_c = th["win_text"] if is_window else (_mix(accent, (255, 255, 255), .4) if dark else accent)
+        sub, sub_c = None, None
+
+        if cur:   # идёт сейчас — заливка
+            d.rounded_rectangle([_px(PAD - 6), _px(y - 6), _px(W - PAD + 6), _px(y + ROW + 6)],
+                                radius=_px(30), fill=_mix(hl, th["bg"], th["halo"]))
+            d.rounded_rectangle([_px(PAD), _px(y), _px(W - PAD), _px(y + ROW)], radius=_px(24), fill=hl)
+            badge_bg, badge_fg, text_c, time_c = "white", hl, "white", "white"
+            sub, sub_c = f"●  Идёт сейчас · ещё {_fmt_min(live[2])}", "white"
+        else:
+            outline = (hl, 4) if nxt else ((_mix(accent, th["bg"], .68), 2) if dark and not is_window else (None, 0))
+            d.rounded_rectangle([_px(PAD), _px(y), _px(W - PAD), _px(y + ROW)], radius=_px(24), fill=card,
+                                outline=outline[0], width=_px(outline[1]))
+            if nxt:
+                label = "Скоро начало" if int(n) == first_n else "Перемена"
+                sub = f"{label} · через {_fmt_min(live[2])}"
+                sub_c = _mix(hl, (255, 255, 255), .35) if dark else hl
+
+        # номер
+        d.ellipse([_px(PAD + 26), _px(cy - 28), _px(PAD + 82), _px(cy + 28)], fill=badge_bg)
+        d.text((_px(PAD + 54), _px(cy)), n or "–", font=_font(30, True), fill=badge_fg, anchor="mm")
         # время справа
-        right = W - PAD - 28
+        tf = _font(23)
+        tw = d.textlength(t, font=tf) if t else 0
         if t:
-            tf = _font(24)
-            tw = d.textlength(t, font=tf)
-            d.rounded_rectangle([right - tw - 28, cy - 22, right, cy + 22], radius=22, fill=SKY)
-            d.text((right - 14, cy), t, font=tf, fill=BLUE, anchor="rm")
-            right -= tw + 28 + 20
+            d.text((_px(right), _px(cy - (14 if sub else 0))), t, font=tf, fill=time_c, anchor="rm")
         # предмет
         sf = _font(32, not is_window)
-        d.text((PAD + 112, cy), fit(s, sf, right - (PAD + 112)), font=sf, fill=GREY if is_window else INK, anchor="lm")
+        room = _px(right - PAD - 112 - 24) - tw
+        d.text((_px(PAD + 112), _px(cy - 15 if sub else cy)), fit(s, sf, room), font=sf, fill=text_c, anchor="lm")
+        if sub:
+            d.text((_px(PAD + 112), _px(cy + 22)), sub, font=_font(20, True), fill=sub_c, anchor="lm")
         y += ROW + GAP
 
-    d.text((W // 2, H - PAD - 6), "Школьный бот №34", font=_font(22), fill=GREY, anchor="mm")
+    d.text((_px(W // 2), _px(H - 44)), FOOTER, font=_font(22), fill=th["foot"], anchor="mm")
+    img = img.resize((W, H), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
     return buf.getvalue()
