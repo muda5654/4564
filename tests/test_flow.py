@@ -1065,5 +1065,20 @@ class InlineTests(_World):
                          ["урок", "урока", "уроков", "уроков", "уроков", "урок", "урока", "уроков"])
 
 
+class OnErrorTests(unittest.TestCase):
+    def _fire(self, exc):
+        cb = FakeCallback("s:notify")
+        run(bot.on_error(SimpleNamespace(exception=exc, update=SimpleNamespace(callback_query=cb))))
+        return cb
+
+    def test_stale_callback_is_silent(self):
+        cb = self._fire(bot.TelegramBadRequest(method=None, message="Bad Request: query is too old and response timeout expired"))
+        self.assertEqual(cb.answers, [])
+
+    def test_real_error_still_shows_toast(self):
+        cb = self._fire(RuntimeError("boom"))
+        self.assertIn("Что-то пошло не так", cb.answers[-1])
+
+
 if __name__ == "__main__":
     unittest.main()
