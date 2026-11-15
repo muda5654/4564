@@ -648,10 +648,11 @@ class FakeGroupMsg:
         self.text, self.sender_chat = text, sender_chat
         self.chat = SimpleNamespace(id=chat_id, title=title, type="supergroup")
         self.from_user = SimpleNamespace(id=uid)
-        self.replies = []
+        self.replies, self.kb = [], None
 
     async def answer(self, text, **kw):
         self.replies.append(text)
+        self.kb = kw.get("reply_markup", self.kb)
 
 
 class ClassChatTests(_World):
@@ -753,14 +754,143 @@ class ClassChatTests(_World):
         self.assertIn("Геометрия", self.bot.to(self.CHAT)[-1].text)
 
     def test_two_chats_of_same_class_share_one_image_upload(self):
+        # через /class так больше не привязать, но в старых базах такие дубли могли остаться
         for chat in (-1001, -1002):
-            self.bot.members[(chat, self.GROUP_ADMIN)] = "administrator"
-            run(handlers_user.chat_class(FakeGroupMsg("/class 9д", chat_id=chat, uid=self.GROUP_ADMIN), self.bot))
+            S.class_chats[chat] = {"cls": "9д", "seen": None, "img": 1, "title": ""}
+        S.class_chats[-1001]["seen"] = S.class_chats[-1002]["seen"] = "old"
         S.site["classes"]["9д"] = [{"n": 1, "subject": "Геометрия", "time": ""}]
         self.bot.photos.clear()
         run(bot.notify_changes(self.bot))
         self.assertEqual(len(self.bot.photos), 2)
         self.assertEqual(sum(isinstance(p.photo, bot.BufferedInputFile) for p in self.bot.photos), 1)  # второй — по file_id
+
+    # ---------- один класс — одна группа ----------
+    OTHER = -2002
+
+    def bind_other(self, text="/class 9д", uid=None, chat=None):
+        chat = chat or self.OTHER
+        self.bot.members[(chat, self.GROUP_ADMIN)] = "administrator"
+        m = FakeGroupMsg(text, chat_id=chat, uid=uid or self.GROUP_ADMIN, title="Другая группа")
+        run(handlers_user.chat_class(m, self.bot))
+        return m
+
+    def test_class_taken_by_other_group_is_rejected(self):
+        self.bind()
+        m = self.bind_other()
+        self.assertNotIn(self.OTHER, S.class_chats)
+        self.assertEqual(S.class_chats[self.CHAT]["cls"], "9д")           # первая группа не пострадала
+        self.assertIn("уже привязан к другой группе", m.replies[0])
+        self.assertIn("администратору", m.replies[0])
+        self.assertEqual(len(self.bot.photos), 1, "во вторую группу расписание не уходит")
+
+    def test_rejection_shows_admin_contact_if_set(self):
+        self.bind()
+        saved = bot.ADMIN_CONTACT
+        try:
+            bot.ADMIN_CONTACT = ""
+            self.assertNotIn("@", self.bind_other().replies[0])
+            bot.ADMIN_CONTACT = "@school_admin"
+            self.assertIn("@school_admin", self.bind_other().replies[0])
+        finally:
+            bot.ADMIN_CONTACT = saved
+
+    def test_taken_class_can_be_found_with_any_spelling(self):
+        self.bind()
+        for text in ("/class 9Д", "/class 9 д", "/class 9d"):
+            self.bind_other(text)
+        self.assertNotIn(self.OTHER, S.class_chats)
+
+    def test_rebinding_same_class_in_same_chat_is_allowed(self):
+        self.bind()
+        m = self.bind()
+        self.assertIn("привязан к классу", m.replies[0])
+        self.assertEqual(S.class_chats[self.CHAT]["cls"], "9д")
+
+    def test_switch_to_taken_class_keeps_old_binding(self):
+        self.bind()
+        self.bind_other("/class 5а")
+        m = self.bind_other("/class 9д")
+        self.assertEqual(S.class_chats[self.OTHER]["cls"], "5а")
+        self.assertIn("5а", m.replies[0])      # сказали, что чат остаётся на прежнем классе
+
+    def test_other_class_is_still_free(self):
+        self.bind()
+        self.bind_other("/class 5а")
+        self.assertEqual(S.class_chats[self.OTHER]["cls"], "5а")
+
+    def test_bot_admin_is_also_blocked_but_gets_hint(self):
+        self.bind()
+        m = self.bind_other(uid=ADMIN)
+        self.assertNotIn(self.OTHER, S.class_chats)
+        self.assertIn("/chats", m.replies[0])
+
+    def test_group_can_unbind_itself_and_class_gets_free(self):
+        self.bind()
+        self.bind("/class off")
+        self.bind_other()
+        self.assertEqual(S.class_chats[self.OTHER]["cls"], "9д")
+
+    def test_admin_unbinds_via_panel_and_class_gets_free(self):
+        self.bind()
+        m = FakeGroupMsg("/chats", uid=ADMIN)
+        run(handlers_admin.chats_cmd(m))
+        self.assertIn(f"a:chd:{self.CHAT}", [d for _, d in buttons_of(m.kb)])
+
+        cb = FakeCallback(f"a:chd:{self.CHAT}")                   # спросил подтверждение, пока ничего не сняли
+        run(bot.admin_cb(cb, self.bot))
+        self.assertIn("Отвязать", cb.edits[-1])
+        self.assertIn(self.CHAT, S.class_chats)
+
+        cb = FakeCallback(f"a:chu:{self.CHAT}")
+        run(bot.admin_cb(cb, self.bot))
+        self.assertNotIn(self.CHAT, S.class_chats)
+        self.assertIn("отвязал", self.bot.to(self.CHAT)[-1].text)  # группа получила уведомление
+        self.assertIn("Классных чатов нет", cb.edits[-1])
+
+        self.bind_other()                                          # класс свободен
+        self.assertEqual(S.class_chats[self.OTHER]["cls"], "9д")
+
+    def test_panel_unbind_survives_restart_and_stale_button(self):
+        self.bind()
+        run(bot.admin_cb(FakeCallback(f"a:chu:{self.CHAT}"), self.bot))
+        S.class_chats = {}
+        state.reload_state()
+        self.assertNotIn(self.CHAT, S.class_chats)
+        cb = FakeCallback(f"a:chu:{self.CHAT}")                    # старая кнопка — не падаем
+        run(bot.admin_cb(cb, self.bot))
+        self.assertIn("уже отвязан", cb.answers[-1])
+
+    def test_panel_unbind_works_if_bot_was_kicked(self):
+        self.bind()
+        self.bot.fail[self.CHAT] = bot.TelegramForbiddenError(method=None, message="Forbidden: bot was kicked")
+        run(bot.admin_cb(FakeCallback(f"a:chu:{self.CHAT}"), self.bot))
+        self.assertNotIn(self.CHAT, S.class_chats)
+
+    def test_only_admin_can_use_panel_buttons(self):
+        self.bind()
+        cb = FakeCallback(f"a:chu:{self.CHAT}", uid=555)
+        run(bot.admin_cb(cb, self.bot))
+        self.assertIn(self.CHAT, S.class_chats)
+
+    def test_unbind_command(self):
+        self.bind()
+        m = FakeGroupMsg("/unbind 9Д", uid=ADMIN)
+        run(handlers_admin.unbind_cmd(m, self.bot))
+        self.assertNotIn(self.CHAT, S.class_chats)
+        self.assertIn("отвязан", m.replies[0])
+        m = FakeGroupMsg("/unbind 9д", uid=ADMIN)
+        run(handlers_admin.unbind_cmd(m, self.bot))
+        self.assertIn("ни к какому чату", m.replies[0])
+
+    def test_panel_has_chats_button(self):
+        self.bind()
+        self.assertIn(("💬 Классные чаты (1)", "a:chl"), buttons_of(bot.admin_kb()))
+
+    def test_legacy_duplicates_are_marked_in_list(self):
+        for chat in (-1001, -1002):
+            S.class_chats[chat] = {"cls": "9д", "seen": None, "img": 1, "title": "x"}
+        text, _ = bot.chats_view()
+        self.assertEqual(text.count("⚠️"), 2)
 
     def test_kicked_bot_is_forgotten_on_send_error(self):
         self.bind()
