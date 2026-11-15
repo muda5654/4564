@@ -22,10 +22,12 @@ from pathlib import Path
 
 import aiohttp
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramMigrateToChat,
+                                TelegramRetryAfter)
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, ErrorEvent, Message,
-                           ReplyKeyboardMarkup)
+from aiogram.types import (BufferedInputFile, CallbackQuery, ChatMemberUpdated, ErrorEvent, InlineQuery,
+                           InlineQueryResultArticle, InlineQueryResultCachedPhoto, InputTextMessageContent,
+                           Message, ReplyKeyboardMarkup)
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 from aiohttp import web
 
@@ -70,6 +72,18 @@ PICK_REMIND_SEC = int(os.getenv("PICK_REMIND_MIN", "120")) * 60   # как ча�
 # Куда слать и где закреплять копию БД. Лучше отдельная приватная группа, где бот — админ.
 BACKUP_CHAT = int(os.getenv("BACKUP_CHAT_ID") or ADMIN_ID)
 BACKUP_HOURS = float(os.getenv("BACKUP_HOURS", "1" if os.getenv("BACKUP_CHAT_ID") else "24"))
+# Куда бот временно загружает картинки для inline-режима, чтобы получить их file_id (сообщение сразу удаляется).
+INLINE_STORAGE_ENV = os.getenv("INLINE_STORAGE_CHAT_ID")      # необязательно; по умолчанию — личка админа
+
+# Защита от «сломавшегося» сайта: подозрительные данные не публикуются без подтверждения админа
+SANITY_MIN_CLASSES = 8        # с какого числа классов в текущем расписании проверять «резкое падение»
+SANITY_DROP = 0.5             # новых классов меньше этой доли от прежних — подозрительно
+SANITY_MIN_LESSONS = 40       # то же для числа уроков
+SANITY_LESSONS_DROP = 0.4
+ALERT_COOLDOWN = 6 * 3600     # не чаще раза в 6 часов писать админу об одной и той же проблеме
+SITE_DOWN_ALERT_SEC = 30 * 60  # сайт недоступен/не читается дольше — сообщить админу
+CHAT_CMD_COOLDOWN = 15        # секунд между командами расписания в одном классном чате
+INLINE_MAX_CLASSES = 30       # сколько классов параллели показывать в inline-результатах
 IDEAS_CHAT_ENV = os.getenv("IDEAS_CHAT_ID")      # необязательно; обычно задаётся командой /ideas_here
 IDEA_WAIT_SEC = 600                              # сколько ждём текст идеи после нажатия кнопки
 IDEA_MAX_LEN = 2000
@@ -167,6 +181,11 @@ class S:
     backup_pin = None         # id закреплённого сообщения с последней копией БД
     backup_mark = None        # db.changes() на момент последней копии
     idea_wait = {}            # user_id -> время нажатия «Подать идею»
+    class_chats = {}          # chat_id группы -> {"cls": класс, "seen": хэш, "img": 0/1, "title": название}
+    chat_last = {}            # chat_id -> время последней команды расписания (антифлуд)
+    suspect = None            # подозрительные данные сайта, ждущие решения админа: {"schedules", "reason", "sig"}
+    alerts = {}               # вид тревоги -> когда последний раз писали админу
+    fail_since = None         # с какого момента сайт не читается подряд
 
 
 PREF_DEFAULTS = {"notify": 1, "notify_img": 0, "theme": 0}   # theme: 0 светлая, 1 тёмная
@@ -196,6 +215,8 @@ def reload_state():
     S.site_choice = db.kv_get("site_choice")
     S.site_prompt = db.kv_get("site_prompt")
     S.archive = db.kv_get("archive", {})
+    S.class_chats = {int(k): v for k, v in db.kv_get("class_chats", {}).items()}
+    S.suspect = None
     S.page_sig = None  # данные в памяти заменились — следующая проверка сайта разберёт страницу заново
     S.ui_messages = {int(k[3:]): set(v) for k, v in db.kv_items("ui:")}
     old_ui = db.kv_get("ui_messages")  # миграция со старого формата (один большой JSON)
@@ -630,27 +651,29 @@ _photo_ids = OrderedDict()    # ключ картинки -> file_id в Telegram
 _photo_pending = {}           # ключ -> Future: кто-то уже рисует и грузит такую же картинку
 
 
-def _image_plan(uid: int, cls: str, date: str, lessons: list):
-    """Всё, от чего зависит вид картинки -> (ключ для кэша, тёмная ли тема, подсветка урока, звонки)."""
+def _image_plan(uid: int, cls: str, date: str, lessons: list, live_on: bool = True, dark=None):
+    """Всё, от чего зависит вид картинки -> (ключ для кэша, тёмная ли тема, подсветка урока, звонки).
+    live_on=False — без подсветки текущего урока (для картинок, которые останутся в чате надолго);
+    dark — тема явно (иначе тема ученика uid)."""
     now = now_local()
     day = parse_date(date, now.date())
     bells = bells_for(day or now.date())
     live = None
-    if day == now.date():
+    if live_on and day == now.date():
         live = live_lesson(lessons, [(_min(a), _min(b)) for a, b in bells], now.hour * 60 + now.minute)
-    dark = bool(pref(uid, "theme"))
+    dark = bool(pref(uid, "theme")) if dark is None else bool(dark)
     return (cls, class_hash(date, lessons), dark, live, bells is BELLS_SAT), dark, live, bells
 
 
-def image_key(uid: int, cls: str, date: str, lessons: list):
-    return _image_plan(uid, cls, date, lessons)[0]
+def image_key(uid: int, cls: str, date: str, lessons: list, live_on: bool = True, dark=None):
+    return _image_plan(uid, cls, date, lessons, live_on, dark)[0]
 
 
-def render_for(uid: int, cls: str, date: str, lessons: list) -> bytes:
+def render_for(uid: int, cls: str, date: str, lessons: list, live_on: bool = True, dark=None) -> bytes:
     """Картинка расписания для конкретного ученика: его тема, время уроков из расписания звонков
     и подсветка текущего урока (только если это расписание на сегодня).
     Готовые картинки кэшируются: у всех из одного класса с одной темой она одинаковая."""
-    key, dark, live, bells = _image_plan(uid, cls, date, lessons)
+    key, dark, live, bells = _image_plan(uid, cls, date, lessons, live_on, dark)
     with _img_lock:
         img = _img_cache.get(key)
         if img is not None:
@@ -674,10 +697,11 @@ def _remember_photo(key, msg):
             _photo_ids.popitem(last=False)
 
 
-async def send_schedule_photo(bot: Bot, uid: int, cls: str, date: str, lessons: list, **kwargs):
+async def send_schedule_photo(bot: Bot, uid: int, cls: str, date: str, lessons: list, live_on: bool = True,
+                              dark=None, **kwargs):
     """Отправляет картинку расписания. Первому ученику с такой картинкой — рисуем и загружаем; всем следующим
     (и тем, кто попросил одновременно с ним) шлём по file_id: без рисования и без загрузки файла."""
-    key = image_key(uid, cls, date, lessons)
+    key = image_key(uid, cls, date, lessons, live_on, dark)
     for _ in range(3):
         fid = _photo_ids.get(key)
         if fid is None:
@@ -698,7 +722,7 @@ async def send_schedule_photo(bot: Bot, uid: int, cls: str, date: str, lessons: 
     if leader:
         _photo_pending[key] = pending
     try:
-        img = await asyncio.to_thread(render_for, uid, cls, date, lessons)
+        img = await asyncio.to_thread(render_for, uid, cls, date, lessons, live_on, dark)
         msg = await safe_call(bot.send_photo, uid, BufferedInputFile(img, "schedule.jpg"), **kwargs)
         _remember_photo(key, msg)
         return msg
@@ -731,7 +755,95 @@ def http_session():
     return _http
 
 
-async def fetch_site():
+async def alert_admin(bot, key: str, text: str, kb=None, cooldown: float = ALERT_COOLDOWN) -> bool:
+    """Пишет админу о проблеме; об одной и той же — не чаще раза в cooldown. True — сообщение ушло."""
+    if bot is None or time.time() - S.alerts.get(key, 0) < cooldown:
+        return False
+    S.alerts[key] = time.time()
+    try:
+        await safe_call(bot.send_message, ADMIN_ID, text, parse_mode="HTML", reply_markup=kb)
+        return True
+    except Exception as e:
+        log.warning("Не удалось написать админу: %s", e)
+        return False
+
+
+def site_metrics(schedules: list) -> tuple:
+    """(классов, уроков) во всех расписаниях сайта — по этим числам видно, что страница «сломалась»."""
+    classes = {c for sch in schedules for c in sch["classes"]}
+    lessons = sum(len(visible(ls)) for sch in schedules for ls in sch["classes"].values())
+    return len(classes), lessons
+
+
+def check_site_sanity(schedules: list):
+    """None — данные похожи на правду. Иначе (вид, причина): "empty" — на сайте ничего не нашли, публиковать
+    нечего; "drop" — резко меньше классов/уроков, чем было: публикуем только с согласия админа."""
+    n_new, l_new = site_metrics(schedules)
+    if n_new == 0:
+        return "empty", "0 классов"
+    n_old, l_old = site_metrics(S.site_all)
+    if n_old >= SANITY_MIN_CLASSES and n_new < n_old * SANITY_DROP:
+        return "drop", f"классов {n_new} вместо {n_old}"
+    if l_old >= SANITY_MIN_LESSONS and l_new < l_old * SANITY_LESSONS_DROP:
+        return "drop", f"уроков {l_new} вместо {l_old}"
+    return None
+
+
+def suspect_kb():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✅ Принять новые данные", callback_data="sus:ok")
+    kb.button(text="🙈 Игнорировать", callback_data="sus:no")
+    kb.adjust(1, 1)
+    return kb.as_markup()
+
+
+async def handle_site_data(bot, schedules: list, sig: str):
+    """Новые данные с сайта: нормальные публикуем, подозрительные придерживаем и спрашиваем админа.
+    Ученики до решения видят прежнее расписание."""
+    verdict = check_site_sanity(schedules)
+    if verdict is None:
+        S.suspect = None
+        S.alerts.pop("empty", None)  # проблема ушла — если вернётся, сообщим сразу
+        return set_site_schedules(schedules)
+    kind, reason = verdict
+    log.warning("Данные сайта не опубликованы (%s): %s", kind, reason)
+    if kind == "empty":
+        S.suspect = None
+        await alert_admin(bot, "empty",
+                          "⚠️ <b>Сайт вернул пустое расписание</b>\n\nНашёл 0 классов — похоже, страница изменилась "
+                          "или сайт сломан. Ученики продолжают видеть прежнее расписание, а я проверю снова, "
+                          "как только страница изменится.")
+        return
+    S.suspect = {"schedules": schedules, "reason": reason, "sig": sig}
+    await alert_admin(bot, f"suspect:{sig}",
+                      f"⚠️ <b>Подозрительное обновление сайта</b>\n\nНа сайте {html.escape(reason)}. Возможно, сайт "
+                      "сломан или изменилась вёрстка. Ученики пока видят прежнее расписание.\n\nПринять новые данные?",
+                      suspect_kb(), cooldown=10 ** 9)
+
+
+async def site_failing(bot):
+    """Сайт не читается: если так дольше SITE_DOWN_ALERT_SEC — один раз предупреждаем админа."""
+    now = time.time()
+    if S.fail_since is None:
+        S.fail_since = now
+    elif now - S.fail_since >= SITE_DOWN_ALERT_SEC:
+        mins = int((now - S.fail_since) // 60)
+        await alert_admin(bot, "down", f"⚠️ <b>Сайт школы не читается уже {mins} мин</b>\n\n"
+                                       f"Ошибка: <code>{html.escape(S.last_error or '—')}</code>\n"
+                                       "Ученики видят последнее сохранённое расписание.")
+
+
+async def site_recovered(bot):
+    S.fail_since = None
+    if bot is not None and S.alerts.pop("down", None):
+        try:
+            await safe_call(bot.send_message, ADMIN_ID, "✅ Сайт школы снова читается.")
+        except Exception as e:
+            log.warning("Не удалось написать админу: %s", e)
+
+
+async def fetch_site(bot=None):
+    """Один проход по сайту. bot нужен, чтобы предупредить админа о проблемах (без него — только лог)."""
     try:
         async with http_session().get(URL) as r:
             r.raise_for_status()
@@ -740,13 +852,18 @@ async def fetch_site():
         # дата — часть отпечатка: у дат без года год выбирается по сегодняшнему дню, так что со сменой дня разбираем заново
         sig = hashlib.md5(page.encode("utf-8", "replace")).hexdigest() + today.isoformat()
         if sig != S.page_sig or not S.site_all:  # страница не менялась — разбирать нечего
-            schedules = await asyncio.to_thread(parse_site, page, today)
-            set_site_schedules(schedules)
+            try:
+                schedules = await asyncio.to_thread(parse_site, page, today)
+            except ValueError:  # страница открылась, но ни одного класса на ней не нашли — это «пустые данные»
+                schedules = []
+            await handle_site_data(bot, schedules, sig)
             S.page_sig = sig
         S.last_error = None
+        await site_recovered(bot)
     except Exception as e:
         S.last_error = f"{type(e).__name__}: {e}"
         log.warning("Ошибка проверки сайта: %s", S.last_error)
+        await site_failing(bot)
     S.last_check = now_local().strftime("%d.%m %H:%M:%S")
 
 
@@ -918,6 +1035,7 @@ async def notify_changes(bot: Bot):
                 db.save_seen(uid, h)
     if todo:
         await fan_out(todo, lambda t: _notify_one(bot, *t))
+    await notify_class_chats(bot)
 
 
 async def refresh(bot: Bot):
@@ -929,7 +1047,7 @@ async def refresh(bot: Bot):
 async def poll_loop(bot: Bot):
     while True:
         try:
-            await fetch_site()
+            await fetch_site(bot)
             await refresh(bot)
         except Exception:
             log.exception("Сбой в цикле проверки")
@@ -1058,7 +1176,7 @@ user_router = Router(name="user")
 
 
 # ---------- старт и выбор класса ----------
-@user_router.message(CommandStart())
+@user_router.message(CommandStart(), F.chat.type == "private")
 async def start(m: Message, bot: Bot):
     cls = S.users.get(m.from_user.id)
     if cls:
@@ -1250,6 +1368,10 @@ USERS_HELP = ("👥 <b>Кто в каком классе</b>\nВыбери кл�
 def admin_kb():
     kb = InlineKeyboardBuilder()
     sizes = [1]
+    if S.suspect:  # данные сайта ждут решения — кнопки прямо в панели
+        kb.button(text="✅ Принять данные сайта", callback_data="sus:ok")
+        kb.button(text="🙈 Игнорировать", callback_data="sus:no")
+        sizes = [2, 1]
     kb.button(text=f"🛠 Тех. работы: {'ВКЛ ✅' if S.maintenance else 'выкл'}", callback_data="a:maint")
     kb.button(text="🔄 Проверить сайт", callback_data="a:check")
     if conflicts():
@@ -1289,7 +1411,11 @@ def status_text():
              f"🎓 Классов: {len(sch['classes'])} · 👥 Пользователей: {len(S.known)}",
              f"🕒 Последняя проверка: {S.last_check or '—'}",
              f"⚠️ Ошибка сайта: {err}",
-             f"💡 Чат для идей: {'настроен ✅' if ideas_chat() else 'не настроен (/ideas_here в группе)'}"]
+             f"💡 Чат для идей: {'настроен ✅' if ideas_chat() else 'не настроен (/ideas_here в группе)'}",
+             f"💬 Классных чатов: {len(S.class_chats)}" + (" (список: /chats)" if S.class_chats else "")]
+    if S.suspect:
+        lines += ["", f"❗ <b>Подозрительные данные сайта ждут решения:</b> {html.escape(S.suspect['reason'])}. "
+                      "Ученики видят прежнее расписание."]
     if len(S.site_all) > 1:
         pick = valid_pick()
         lines += ["", f"🗓 <b>На сайте расписаний: {len(S.site_all)}</b>"]
@@ -1331,6 +1457,8 @@ def stats_text():
             f"🔕 Выключили уведомления: {muted}\n"
             f"📣 Рассылок: {S.stats['broadcast']}\n"
             f"💡 Идей получено: {S.stats['ideas']}\n"
+            f"💬 Классных чатов: {len(S.class_chats)} · команд в них: {S.stats['chat_cmd']}\n"
+            f"🔎 Inline-запросов: {S.stats['inline']}\n"
             f"🛠 Отказов на тех. работах: {S.stats['blocked']}\n"
             f"⏱ Бот работает: {up // 3600} ч {up % 3600 // 60} мин\n"
             f"<i>Всё хранится в базе данных и сохраняется после перезапуска.</i>")
@@ -1512,6 +1640,41 @@ async def broadcast_idea(bot: Bot):
     return ok, len(ids)
 
 
+@admin_router.callback_query(F.data.in_({"sus:ok", "sus:no"}))
+async def suspect_cb(cb: CallbackQuery, bot: Bot):
+    """Решение админа по подозрительным данным сайта."""
+    if not is_admin(cb.from_user):
+        return await cb.answer("⛔ Нет доступа", show_alert=True)
+    sus = S.suspect
+    if not sus:
+        await safe_edit(cb, "ℹ️ Это уже неактуально: данные на сайте с тех пор изменились.")
+        return await cb.answer()
+    S.suspect = None
+    if cb.data == "sus:ok":
+        set_site_schedules(sus["schedules"])
+        await safe_edit(cb, "✅ <b>Принял новые данные сайта.</b> Ученики получают обновление.")
+        await cb.answer("Готово")
+        await refresh(bot)
+    else:
+        await safe_edit(cb, "🙈 <b>Игнорирую эти данные.</b> Ученики видят прежнее расписание. "
+                            "Когда страница на сайте изменится, я проверю её заново.")
+        await cb.answer("Ок")
+
+
+@admin_router.message(Command("chats"))
+async def chats_cmd(m: Message):
+    """Список классных чатов, к которым привязан бот."""
+    if not is_admin(m.from_user):
+        return
+    if not S.class_chats:
+        return await m.answer("💬 Классных чатов нет. Добавь бота в группу и напиши там /class 9д")
+    rows = sorted(S.class_chats.items(), key=lambda kv: class_sort_key(kv[1]["cls"]))
+    lines = [f"💬 <b>Классные чаты ({len(rows)})</b>", ""]
+    lines += [f"• <b>{html.escape(r['cls'])}</b> — {html.escape(r.get('title') or 'без названия')} "
+              f"({'картинкой' if r.get('img') else 'текстом'})" for _, r in rows]
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+
 @admin_router.message(Command("ideas_here"))
 async def ideas_here(m: Message):
     """Админ отправляет эту команду в группе — бот запоминает её как чат для идей."""
@@ -1578,7 +1741,7 @@ async def _act_mode(cb, bot):
 
 
 async def _act_check(cb, bot):
-    await fetch_site()
+    await fetch_site(bot)
     await refresh(bot)
 
 
@@ -1700,6 +1863,351 @@ async def got_file(m: Message, bot: Bot):
 
 
 # ==========================================================================
+# Классные чаты и inline-режим
+# ==========================================================================
+
+chat_router = Router(name="chat")
+GROUPS = {"group", "supergroup"}
+
+
+def resolve_class(text: str):
+    """'9Д' / '9 д' / '11а' -> ключ класса из текущего расписания. Не нашли или неоднозначно -> None."""
+    nc = norm_class(text) if text else None
+    if not nc:
+        return None
+    classes = current()["classes"]
+    if nc in classes:
+        return nc
+    cands = [c for c in classes if c.startswith(nc + " ")]  # '11а' -> '11а гуманитарный профиль'
+    return cands[0] if len(cands) == 1 else None
+
+
+# ---------- классный чат: привязка ----------
+def save_class_chats():
+    db.kv_set("class_chats", {str(k): v for k, v in S.class_chats.items()})
+
+
+def bind_chat(chat_id: int, cls: str, title: str):
+    old = S.class_chats.get(chat_id) or {}
+    S.class_chats[chat_id] = {"cls": cls, "seen": None, "img": old.get("img", 1), "title": title or ""}
+    save_class_chats()
+
+
+def unbind_chat(chat_id: int) -> bool:
+    if S.class_chats.pop(chat_id, None) is None:
+        return False
+    save_class_chats()
+    return True
+
+
+def rebind_chat(old_id: int, new_id: int):
+    """Группа стала супергруппой — у неё новый id."""
+    rec = S.class_chats.pop(old_id, None)
+    if rec is not None:
+        S.class_chats[new_id] = rec
+        save_class_chats()
+
+
+async def can_manage_chat(bot: Bot, m: Message) -> bool:
+    """Привязывать чат к классу может админ бота и администраторы этой группы."""
+    if is_admin(m.from_user):
+        return True
+    if getattr(m, "sender_chat", None) is not None and m.sender_chat.id == m.chat.id:
+        return True  # администратор группы пишет анонимно
+    try:
+        member = await bot.get_chat_member(m.chat.id, m.from_user.id)
+    except Exception:
+        return False
+    return getattr(member, "status", "") in ("creator", "administrator")
+
+
+def _chat_cooldown_ok(chat_id: int) -> bool:
+    now = time.time()
+    if now - S.chat_last.get(chat_id, 0) < CHAT_CMD_COOLDOWN:
+        return False
+    S.chat_last[chat_id] = now
+    return True
+
+
+async def send_class_schedule(bot: Bot, chat_id: int, rec: dict, as_image: bool, prefix: str = ""):
+    """Расписание класса в классный чат. -> хэш отправленного расписания (None — класса нет в расписании).
+    Картинка без подсветки текущего урока: она останется в чате надолго."""
+    cls, sch = rec["cls"], current()
+    lessons = sch["classes"].get(cls)
+    if lessons is None:
+        await safe_call(bot.send_message, chat_id, f"ℹ️ Класса {html.escape(cls)} сейчас нет в расписании.")
+        return None
+    date = class_date(sch, cls)
+    if as_image:
+        await send_schedule_photo(bot, chat_id, cls, date, lessons, live_on=False,
+                                  caption=f"{prefix}🖼 <b>Расписание {html.escape(cls)}</b>\n📅 {html.escape(short_date(date))}",
+                                  parse_mode="HTML")
+    else:
+        await safe_call(bot.send_message, chat_id, prefix + format_text(cls, date, lessons), parse_mode="HTML")
+    return class_hash(date, lessons)
+
+
+CHAT_HELP = ("👋 <b>Бот расписания школы №34</b>\n\n"
+             "Чтобы я присылал сюда расписание класса, администратор группы пишет:\n"
+             "<code>/class 9д</code> — привязать чат к классу (свой вместо 9д)\n\n"
+             "<b>Команды в чате:</b>\n"
+             "/schedule — расписание текстом\n"
+             "/image — расписание картинкой\n"
+             "/bells — расписание звонков\n"
+             "/class — на что настроен чат\n\n"
+             "<b>Для админов группы:</b>\n"
+             "<code>/class text</code> или <code>/class image</code> — в каком виде присылать обновления\n"
+             "<code>/class off</code> — отвязать чат")
+
+
+@chat_router.my_chat_member(F.chat.type.in_(GROUPS))
+async def bot_membership(ev: ChatMemberUpdated, bot: Bot):
+    """Бота добавили в группу — здороваемся; удалили — забываем привязку."""
+    new, old = ev.new_chat_member.status, ev.old_chat_member.status
+    if new in ("left", "kicked"):
+        if unbind_chat(ev.chat.id):
+            log.info("Бота убрали из чата %s — привязка к классу удалена", ev.chat.id)
+    elif old in ("left", "kicked") and new in ("member", "administrator"):
+        try:
+            await safe_call(bot.send_message, ev.chat.id, CHAT_HELP, parse_mode="HTML")
+        except Exception as e:
+            log.info("Не удалось поздороваться в чате %s: %s", ev.chat.id, e)
+
+
+@chat_router.message(Command("start", "help"), F.chat.type.in_(GROUPS))
+async def chat_help(m: Message):
+    await m.answer(CHAT_HELP, parse_mode="HTML")
+
+
+@chat_router.message(Command("class"), F.chat.type.in_(GROUPS))
+async def chat_class(m: Message, bot: Bot):
+    parts = (m.text or "").split(maxsplit=1)
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    rec = S.class_chats.get(m.chat.id)
+    if not arg:
+        if rec:
+            return await m.answer(f"💬 Чат привязан к классу <b>{html.escape(rec['cls'])}</b>. Обновления приходят "
+                                  f"<b>{'картинкой' if rec.get('img') else 'текстом'}</b>.\n\n"
+                                  "Админы группы: <code>/class 9д</code> — сменить класс, <code>/class text</code> / "
+                                  "<code>/class image</code> — вид, <code>/class off</code> — отвязать.", parse_mode="HTML")
+        return await m.answer("Чат не привязан к классу. Администратор группы: <code>/class 9д</code>", parse_mode="HTML")
+    if not await can_manage_chat(bot, m):
+        return await m.answer("⛔ Привязывать чат к классу могут только администраторы группы.")
+    low = arg.lower()
+    if low in ("off", "выкл", "stop", "стоп"):
+        return await m.answer("✅ Отвязал. Обновления сюда больше не приходят." if unbind_chat(m.chat.id)
+                              else "Чат и так не привязан к классу.")
+    if low in ("text", "текст", "image", "img", "картинка", "картинкой"):
+        if not rec:
+            return await m.answer("Сначала привяжи чат к классу: <code>/class 9д</code>", parse_mode="HTML")
+        rec["img"] = 0 if low in ("text", "текст") else 1
+        save_class_chats()
+        return await m.answer(f"✅ Обновления будут приходить <b>{'картинкой' if rec['img'] else 'текстом'}</b>.",
+                              parse_mode="HTML")
+    cls = resolve_class(arg)
+    if not cls:
+        return await m.answer(f"🤷 Не нашёл класс «{html.escape(arg)}» в текущем расписании. "
+                              "Напиши, например: <code>/class 9д</code>", parse_mode="HTML")
+    bind_chat(m.chat.id, cls, m.chat.title)
+    rec = S.class_chats[m.chat.id]
+    await m.answer(f"✅ Чат привязан к классу <b>{html.escape(cls)}</b>. Когда расписание изменится, я напишу сюда. "
+                   "Команды: /schedule, /image, /bells.", parse_mode="HTML")
+    rec["seen"] = await send_class_schedule(bot, m.chat.id, rec, bool(rec["img"]))
+    save_class_chats()
+
+
+async def _chat_show(m: Message, bot: Bot, as_image: bool):
+    rec = S.class_chats.get(m.chat.id)
+    if not rec:
+        return await m.answer("Чат не привязан к классу. Администратор группы: <code>/class 9д</code>", parse_mode="HTML")
+    if not _chat_cooldown_ok(m.chat.id):
+        return  # не засоряем чат, если командой пользуются слишком часто
+    inc("chat_cmd")
+    await send_class_schedule(bot, m.chat.id, rec, as_image)
+
+
+@chat_router.message(Command("schedule"), F.chat.type.in_(GROUPS))
+async def chat_schedule(m: Message, bot: Bot):
+    await _chat_show(m, bot, False)
+
+
+@chat_router.message(Command("image"), F.chat.type.in_(GROUPS))
+async def chat_image(m: Message, bot: Bot):
+    await _chat_show(m, bot, True)
+
+
+@chat_router.message(Command("bells"), F.chat.type.in_(GROUPS))
+async def chat_bells(m: Message):
+    if _chat_cooldown_ok(m.chat.id):
+        inc("chat_cmd")
+        await m.answer(BELLS_TEXT, parse_mode="HTML")
+
+
+# ---------- классный чат: уведомления об изменениях ----------
+async def _notify_chat(bot: Bot, chat_id: int, date: str, lessons: list, h: str):
+    rec = S.class_chats.get(chat_id)
+    if rec is None or rec.get("seen") == h:
+        return
+    rec["seen"] = h  # даже при ошибке, чтобы не слать повторно каждую проверку
+    save_class_chats()
+    prefix = "🔔 <b>Расписание обновилось!</b>\n"
+    for _ in range(2):  # второй заход — если группа стала супергруппой и сменила id
+        try:
+            if rec.get("img"):
+                await send_schedule_photo(bot, chat_id, rec["cls"], date, lessons, live_on=False,
+                                          caption=f"{prefix}📅 {html.escape(short_date(date))}", parse_mode="HTML")
+            else:
+                await safe_call(bot.send_message, chat_id, prefix + "\n" + format_text(rec["cls"], date, lessons),
+                                parse_mode="HTML")
+            inc("chat_notified")
+            return
+        except TelegramMigrateToChat as e:
+            rebind_chat(chat_id, e.migrate_to_chat_id)
+            chat_id = e.migrate_to_chat_id
+        except TelegramForbiddenError:
+            unbind_chat(chat_id)  # бота выгнали или запретили писать
+            log.info("Чат %s закрыт для бота — привязка к классу удалена", chat_id)
+            return
+        except TelegramBadRequest as e:
+            if "chat not found" in str(e).lower():
+                unbind_chat(chat_id)
+                log.info("Чат %s не найден — привязка к классу удалена", chat_id)
+            else:
+                log.warning("Не отправлено в чат %s: %s", chat_id, e)
+            return
+        except Exception as e:
+            log.warning("Не отправлено в чат %s: %s", chat_id, e)
+            return
+
+
+async def notify_class_chats(bot: Bot):
+    """Присылает обновление в классные чаты, где расписание класса изменилось."""
+    if S.maintenance or not S.class_chats:
+        return
+    sch, todo, dirty = current(), [], False
+    for chat_id, rec in list(S.class_chats.items()):
+        lessons = sch["classes"].get(rec["cls"])
+        if lessons is None:
+            continue
+        date = class_date(sch, rec["cls"])
+        h = class_hash(date, lessons)
+        if rec.get("seen") is None:  # новая привязка: молча запоминаем текущее состояние
+            rec["seen"], dirty = h, True
+        elif rec["seen"] != h:
+            todo.append((chat_id, date, lessons, h))
+    if dirty:
+        save_class_chats()
+    if todo:
+        await fan_out(todo, lambda t: _notify_chat(bot, *t))
+
+
+# ---------- inline-режим: @бот 9д в любом чате ----------
+def inline_storage_chat() -> int:
+    return int(INLINE_STORAGE_ENV) if INLINE_STORAGE_ENV else ADMIN_ID
+
+
+async def inline_photo_id(bot: Bot, cls: str, date: str, lessons: list, dark: bool):
+    """file_id картинки для inline. Если такой картинки в Telegram ещё нет — загружаем её в служебный чат
+    (сообщение сразу удаляется). Без подсветки текущего урока: картинку отправят в чат надолго."""
+    key = image_key(0, cls, date, lessons, live_on=False, dark=dark)
+    fid = _photo_ids.get(key)
+    if fid:
+        return fid
+    chat = inline_storage_chat()
+    try:
+        msg = await send_schedule_photo(bot, chat, cls, date, lessons, live_on=False, dark=dark,
+                                        disable_notification=True)
+    except Exception as e:
+        log.warning("Не удалось подготовить картинку для inline: %s", e)
+        return None
+    try:
+        await bot.delete_message(chat, msg.message_id)
+    except Exception:
+        pass
+    return _photo_ids.get(key)
+
+
+def _lessons_word(n: int) -> str:
+    return "урок" if n % 10 == 1 and n % 100 != 11 else "урока" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "уроков"
+
+
+def _article(rid: str, title: str, description: str, text: str) -> dict:
+    return {"kind": "article", "id": rid, "title": title, "description": description, "text": text}
+
+
+async def _inline_for_class(bot: Bot, cls: str, sch: dict, with_photos: bool) -> list:
+    lessons, date = sch["classes"][cls], class_date(sch, cls)
+    short, n = short_date(date), len(visible(lessons))
+    info = f"{short} · {n} {_lessons_word(n)}" if n else f"{short} · уроков нет"
+    out = []
+    if with_photos:
+        light, dark = await asyncio.gather(inline_photo_id(bot, cls, date, lessons, False),
+                                           inline_photo_id(bot, cls, date, lessons, True))
+        caption = f"🖼 <b>Расписание {html.escape(cls)}</b>\n📅 {html.escape(short)}"
+        for rid, fid, title in (("pl", light, f"🖼 {cls} · светлая тема"), ("pd", dark, f"🌙 {cls} · тёмная тема")):
+            if fid:
+                out.append({"kind": "photo", "id": rid, "file_id": fid, "title": title, "description": info,
+                            "caption": caption})
+    out.append(_article("t", f"📝 {cls} · текстом", info, format_text(cls, date, lessons)))
+    return out
+
+
+async def inline_results(bot: Bot, uid: int, query: str, with_photos: bool = True) -> list:
+    """Что показать на запрос @бот <query>: список словарей (kind photo/article) — переводятся в объекты aiogram отдельно."""
+    q = (query or "").strip()
+    if S.maintenance and uid != ADMIN_ID:
+        return [_article("m", "🛠 Идут технические работы", "Попробуйте позже", "🛠 Бот на технических работах. Попробуйте позже.")]
+    sch = current()
+    classes = sch["classes"]
+    if not classes:
+        return [_article("e", "Расписание ещё не загружено", "Попробуйте через минуту", "Расписание ещё не загружено.")]
+    cls = resolve_class(q) if q else S.users.get(uid)
+    if cls and cls in classes:
+        return await _inline_for_class(bot, cls, sch, with_photos)
+    if q.isdigit():  # «9» — вся параллель
+        group = sorted((c for c in classes if grade_of(c) == int(q)), key=class_sort_key)[:INLINE_MAX_CLASSES]
+        if group:
+            out = []
+            for i, c in enumerate(group):
+                date, n = class_date(sch, c), len(visible(classes[c]))
+                out.append(_article(f"c{i}", f"📝 {c}", f"{short_date(date)} · {n} {_lessons_word(n)}",
+                                    format_text(c, date, classes[c])))
+            return out
+    if not q:
+        return [_article("h", "Напиши класс, например 9д", "Выбери класс в боте — и подсказка появится сразу",
+                         "ℹ️ Чтобы увидеть расписание, напиши в строке бота класс, например 9д.")]
+    return [_article("n", f"Класс «{q}» не найден", "Проверь написание, например: 9д", f"🤷 Класс «{q}» не найден в расписании.")]
+
+
+def inline_objects(items: list) -> list:
+    out = []
+    for it in items:
+        if it["kind"] == "photo":
+            out.append(InlineQueryResultCachedPhoto(id=it["id"], photo_file_id=it["file_id"], title=it["title"],
+                                                    description=it["description"], caption=it["caption"],
+                                                    parse_mode="HTML"))
+        else:
+            out.append(InlineQueryResultArticle(
+                id=it["id"], title=it["title"], description=it["description"],
+                input_message_content=InputTextMessageContent(message_text=it["text"], parse_mode="HTML")))
+    return out
+
+
+@user_router.inline_query()
+async def inline_handler(q: InlineQuery, bot: Bot):
+    inc("inline")
+    try:  # Telegram ждёт ответ недолго: если картинки готовятся дольше, отвечаем хотя бы текстом
+        items = await asyncio.wait_for(inline_results(bot, q.from_user.id, q.query), 8)
+    except asyncio.TimeoutError:
+        items = await inline_results(bot, q.from_user.id, q.query, with_photos=False)
+    personal = not (q.query or "").strip()  # без запроса показываем «мой» класс — ответ у каждого свой
+    try:
+        await safe_call(q.answer, inline_objects(items), cache_time=5 if personal else 20, is_personal=personal)
+    except TelegramBadRequest as e:  # запрос успел устареть — это нормально
+        log.debug("inline: %s", e)
+
+
+# ==========================================================================
 # Middleware, ошибки, запуск
 # ==========================================================================
 
@@ -1731,6 +2239,9 @@ class Maintenance(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = data.get("event_from_user")
         if S.maintenance and not is_admin(user):
+            chat = data.get("event_chat")
+            if isinstance(event, Message) and chat is not None and chat.type != "private":
+                return  # в группах на тех. работах молчим, иначе бот отвечал бы на каждое сообщение
             inc("blocked")
             if isinstance(event, CallbackQuery):
                 await event.answer("🛠 Идут технические работы", show_alert=True)
@@ -1767,6 +2278,20 @@ async def health_server():
     await web.TCPSite(runner, "0.0.0.0", int(port)).start()
 
 
+async def setup_group_commands(bot: Bot):
+    """Подсказки команд в меню группового чата."""
+    try:
+        from aiogram.types import BotCommand, BotCommandScopeAllGroupChats
+        await bot.set_my_commands(
+            [BotCommand(command="schedule", description="Расписание текстом"),
+             BotCommand(command="image", description="Расписание картинкой"),
+             BotCommand(command="bells", description="Расписание звонков"),
+             BotCommand(command="class", description="Привязать чат к классу")],
+            scope=BotCommandScopeAllGroupChats())
+    except Exception as e:
+        log.warning("Не удалось задать команды для групп: %s", e)
+
+
 async def main():
     load_state()
     bot = Bot(BOT_TOKEN)
@@ -1776,8 +2301,9 @@ async def main():
         observer.outer_middleware(Maintenance())
     dp.errors.register(on_error)
     # порядок важен: админские команды и кнопки — раньше всего, «не понял» — в самом конце
-    dp.include_routers(admin_router, user_router, fallback_router)
+    dp.include_routers(admin_router, chat_router, user_router, fallback_router)
     await bot.delete_webhook(drop_pending_updates=True)
+    await setup_group_commands(bot)
     await health_server()
     await auto_restore(bot)
     await asyncio.to_thread(warm_up)
