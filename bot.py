@@ -55,6 +55,8 @@ def _required(name: str) -> str:
     return value
 
 
+ADMIN_CONTACT = (os.getenv("ADMIN_CONTACT") or "").strip()  # необязательно: @username админа, куда писать про отвязку класса
+
 BOT_TOKEN = _required("BOT_TOKEN")
 try:
     ADMIN_ID = int(_required("ADMIN_ID"))
@@ -1389,9 +1391,10 @@ def admin_kb():
     kb.button(text="👥 Кто в классе", callback_data="a:ul")
     kb.button(text="📣 Рассылка", callback_data="a:say")
     kb.button(text="💡 Идеи", callback_data="a:idea")
+    kb.button(text=f"💬 Классные чаты ({len(S.class_chats)})", callback_data="a:chl")
     kb.button(text="💾 Скачать БД", callback_data="a:dbget")
     kb.button(text="📤 Загрузить БД", callback_data="a:dbput")
-    sizes += [2] * 6
+    sizes += [2] * 6 + [1]
     kb.adjust(*sizes)
     return kb.as_markup()
 
@@ -1661,18 +1664,96 @@ async def suspect_cb(cb: CallbackQuery, bot: Bot):
         await cb.answer("Ок")
 
 
+def chats_view():
+    """-> (текст, клавиатура) со списком классных чатов; под каждым чатом кнопка «отвязать»."""
+    if not S.class_chats:
+        return "💬 Классных чатов нет. Добавь бота в группу и напиши там /class 9д", None
+    rows = sorted(S.class_chats.items(), key=lambda kv: class_sort_key(kv[1]["cls"]))
+    dup = Counter(r["cls"] for _, r in rows)
+    lines = [f"💬 <b>Классные чаты ({len(rows)})</b>", ""]
+    kb = InlineKeyboardBuilder()
+    for chat_id, r in rows:
+        title = r.get("title") or "без названия"
+        warn = " ⚠️ класс привязан к нескольким чатам" if dup[r["cls"]] > 1 else ""
+        lines.append(f"• <b>{html.escape(r['cls'])}</b> — {html.escape(title)} "
+                     f"({'картинкой' if r.get('img') else 'текстом'}){warn}")
+        kb.button(text=f"🔓 Отвязать {r['cls']} · {title[:24]}", callback_data=f"a:chd:{chat_id}")
+    kb.adjust(1)
+    lines += ["", "Нажми на чат, чтобы отвязать его от класса. Освободившийся класс можно привязать к другой группе."]
+    return "\n".join(lines), kb.as_markup()
+
+
 @admin_router.message(Command("chats"))
 async def chats_cmd(m: Message):
     """Список классных чатов, к которым привязан бот."""
     if not is_admin(m.from_user):
         return
-    if not S.class_chats:
-        return await m.answer("💬 Классных чатов нет. Добавь бота в группу и напиши там /class 9д")
-    rows = sorted(S.class_chats.items(), key=lambda kv: class_sort_key(kv[1]["cls"]))
-    lines = [f"💬 <b>Классные чаты ({len(rows)})</b>", ""]
-    lines += [f"• <b>{html.escape(r['cls'])}</b> — {html.escape(r.get('title') or 'без названия')} "
-              f"({'картинкой' if r.get('img') else 'текстом'})" for _, r in rows]
-    await m.answer("\n".join(lines), parse_mode="HTML")
+    text, kb = chats_view()
+    await m.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def unbind_by_admin(bot: Bot, chat_id: int) -> bool:
+    """Отвязывает чат от класса по решению админа и сообщает об этом в группу."""
+    rec = S.class_chats.get(chat_id)
+    if rec is None or not unbind_chat(chat_id):
+        return False
+    try:
+        await safe_call(bot.send_message, chat_id,
+                        f"ℹ️ Администратор бота отвязал этот чат от класса <b>{html.escape(rec['cls'])}</b>. "
+                        "Обновления сюда больше не приходят.\nПривязать заново: <code>/class 9д</code>",
+                        parse_mode="HTML")
+    except Exception as e:  # бота могли уже выгнать — привязка всё равно снята
+        log.info("Не удалось сообщить об отвязке в чат %s: %s", chat_id, e)
+    log.info("Админ отвязал чат %s от класса %s", chat_id, rec["cls"])
+    return True
+
+
+@admin_router.message(Command("unbind"))
+async def unbind_cmd(m: Message, bot: Bot):
+    """/unbind 9д — отвязать класс от группы (если нужно быстро, без панели)."""
+    if not is_admin(m.from_user):
+        return
+    parts = (m.text or "").split(maxsplit=1)
+    nc = norm_class(parts[1]) if len(parts) > 1 else None
+    if not nc:
+        return await m.answer("Напиши класс: <code>/unbind 9д</code>. Все чаты — /chats", parse_mode="HTML")
+    ids = [c for c, r in S.class_chats.items() if r["cls"] == nc or r["cls"].startswith(nc + " ")]
+    if not ids:
+        return await m.answer(f"Класс {html.escape(nc)} ни к какому чату не привязан.")
+    for chat_id in ids:
+        await unbind_by_admin(bot, chat_id)
+    await m.answer(f"✅ Класс {html.escape(nc)} отвязан ({len(ids)}). Теперь его можно привязать к другой группе.")
+
+
+async def chats_cb(cb: CallbackQuery, bot: Bot, act: str):
+    """Кнопки панели про классные чаты: a:chl (список), a:chd:<id> (подтверждение), a:chu:<id> (отвязать)."""
+    kind, _, raw = act.partition(":")
+    try:
+        chat_id = int(raw) if raw else None
+    except ValueError:
+        return await cb.answer()
+    if kind == "chu":
+        rec = S.class_chats.get(chat_id)
+        done = await unbind_by_admin(bot, chat_id)
+        await cb.answer(f"Класс {rec['cls']} отвязан" if done else "Этот чат уже отвязан")
+    elif kind == "chd":
+        rec = S.class_chats.get(chat_id)
+        if rec is None:
+            await cb.answer("Этот чат уже отвязан", show_alert=True)
+        else:
+            kb = InlineKeyboardBuilder()
+            kb.button(text="✅ Да, отвязать", callback_data=f"a:chu:{chat_id}")
+            kb.button(text="◀️ Назад", callback_data="a:chl")
+            kb.adjust(1)
+            await safe_edit(cb, f"🔓 Отвязать чат <b>{html.escape(rec.get('title') or 'без названия')}</b> "
+                                f"от класса <b>{html.escape(rec['cls'])}</b>?\n\n"
+                                "Обновления расписания в этот чат приходить перестанут, в группу придёт уведомление. "
+                                "Класс освободится для другой группы.", kb.as_markup())
+            return await cb.answer()
+    else:
+        await cb.answer()
+    text, kb = chats_view()
+    await safe_edit(cb, text, kb)
 
 
 @admin_router.message(Command("ideas_here"))
@@ -1830,6 +1911,8 @@ async def admin_cb(cb: CallbackQuery, bot: Bot):
         for chunk in users_report([cls]):
             await cb.message.answer(chunk, parse_mode="HTML")
         return await cb.answer()
+    if act == "chl" or act.startswith(("chd:", "chu:")):
+        return await chats_cb(cb, bot, act)
     handler = ACTIONS.get(act)
     if handler is None:
         return await cb.answer()
@@ -1891,6 +1974,11 @@ def bind_chat(chat_id: int, cls: str, title: str):
     old = S.class_chats.get(chat_id) or {}
     S.class_chats[chat_id] = {"cls": cls, "seen": None, "img": old.get("img", 1), "title": title or ""}
     save_class_chats()
+
+
+def chat_owner(cls: str, exclude: int = None):
+    """id чата, к которому уже привязан этот класс (кроме exclude). Один класс — одна группа."""
+    return next((c for c, r in S.class_chats.items() if r["cls"] == cls and c != exclude), None)
 
 
 def unbind_chat(chat_id: int) -> bool:
@@ -2008,6 +2096,17 @@ async def chat_class(m: Message, bot: Bot):
     if not cls:
         return await m.answer(f"🤷 Не нашёл класс «{html.escape(arg)}» в текущем расписании. "
                               "Напиши, например: <code>/class 9д</code>", parse_mode="HTML")
+    if chat_owner(cls, exclude=m.chat.id) is not None:  # класс уже занят другой группой
+        stay = S.class_chats.get(m.chat.id)
+        text = (f"🔒 Класс <b>{html.escape(cls)}</b> уже привязан к другой группе, поэтому привязать его сюда нельзя.\n\n"
+                "Чтобы отвязать его от той группы, напишите администратору бота"
+                + (f": {html.escape(ADMIN_CONTACT)}" if ADMIN_CONTACT else "")
+                + " — он отвяжет класс, после этого его можно будет привязать здесь.")
+        if stay:
+            text += f"\n\nЭтот чат пока остаётся привязанным к классу <b>{html.escape(stay['cls'])}</b>."
+        if is_admin(m.from_user):
+            text += "\n\n🛠 Ты админ бота: отвязать можно в панели — /chats."
+        return await m.answer(text, parse_mode="HTML")
     bind_chat(m.chat.id, cls, m.chat.title)
     rec = S.class_chats[m.chat.id]
     await m.answer(f"✅ Чат привязан к классу <b>{html.escape(cls)}</b>. Когда расписание изменится, я напишу сюда. "
