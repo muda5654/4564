@@ -1,11 +1,3 @@
-"""Школьный бот №34: расписание уроков с сайта школы.
-Запуск: python bot.py   (переменные окружения — в .env, образец в .env.example)
-
-Проект из трёх файлов:
-  bot.py       — всё, что связано с Telegram: настройки, состояние, интерфейс, обработчики, запуск
-  schedule.py  — парсинг сайта, слияние расписаний, текстовый вывод и картинка (без aiogram)
-  db.py        — SQLite
-"""
 import asyncio
 import hashlib
 import html
@@ -382,6 +374,13 @@ async def safe_call(fn, *args, **kwargs):
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after + 1)
         return await fn(*args, **kwargs)
+
+
+async def ack(cb: CallbackQuery, text: str = None):
+    """Ответ на нажатие кнопки, пригодный для asyncio.gather.
+    cb.answer() в aiogram возвращает не корутину, а объект-метод; gather в Python 3.14 кладёт аргументы
+    в словарь и падает на нём (TypeError: unhashable type). Обёртка отдаёт настоящую корутину."""
+    await cb.answer(text)
 
 
 async def safe_edit(cb: CallbackQuery, text: str, kb=None):
@@ -1194,7 +1193,7 @@ async def start(m: Message, bot: Bot):
 async def pick_grade(cb: CallbackQuery):
     g = int(cb.data[2:])
     remember_ui(cb.from_user.id, cb.message)
-    await asyncio.gather(safe_edit(cb, f"🎓 <b>{g} классы</b>\nВыбери свой класс:", classes_kb(g)), cb.answer())
+    await asyncio.gather(safe_edit(cb, f"🎓 <b>{g} классы</b>\nВыбери свой класс:", classes_kb(g)), ack(cb))
 
 
 @user_router.callback_query(F.data.startswith("c:"))
@@ -1210,13 +1209,13 @@ async def pick_class(cb: CallbackQuery, bot: Bot):
     remember_ui(uid, cb.message)
     await asyncio.gather(safe_edit(cb, f"✅ Класс: <b>{html.escape(cls)}</b>"),
                          send_menu(bot, cb.from_user, "Готово! Выбери раздел ниже 👇"),
-                         cb.answer())
+                         ack(cb))
 
 
 @user_router.callback_query(F.data == "chg")
 async def change_cb(cb: CallbackQuery):
     remember_ui(cb.from_user.id, cb.message)
-    await asyncio.gather(safe_edit(cb, "🎓 <b>Выбери параллель:</b>", grades_kb()), cb.answer())
+    await asyncio.gather(safe_edit(cb, "🎓 <b>Выбери параллель:</b>", grades_kb()), ack(cb))
 
 
 # ---------- настройки ----------
@@ -1245,7 +1244,7 @@ async def settings_cb(cb: CallbackQuery):
     elif act == "fmt":  # кнопка из старых сообщений
         set_pref(uid, "notify_img", not pref(uid, "notify_img"))
     remember_ui(uid, cb.message)
-    await asyncio.gather(safe_edit(cb, settings_text(uid), settings_kb(uid)), cb.answer("Сохранено"))
+    await asyncio.gather(safe_edit(cb, settings_text(uid), settings_kb(uid)), ack(cb, "Сохранено"))
 
 
 # ---------- расписание ----------
