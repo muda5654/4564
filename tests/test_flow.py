@@ -1,5 +1,3 @@
-"""Сценарий админа целиком: на сайте 2 расписания -> бот пишет админу -> админ жмёт 14 или 16 -> ученики получают нужное.
-Запуск: python -m unittest discover -s tests -v"""
 import asyncio
 import os
 import sys
@@ -77,6 +75,18 @@ class FakeBot:
         return [m for m in self.sent if m.chat_id == chat_id]
 
 
+class _AiogramMethod:
+    """Как настоящий cb.answer() в aiogram: можно await-ить, но это не корутина и не хешируется
+    (из-за этого asyncio.gather в Python 3.14 падал с TypeError)."""
+    __hash__ = None
+
+    def __init__(self, coro):
+        self._coro = coro
+
+    def __await__(self):
+        return self._coro.__await__()
+
+
 class FakeCallback:
     def __init__(self, data, uid=ADMIN):
         self.data, self.from_user = data, SimpleNamespace(id=uid)
@@ -89,8 +99,10 @@ class FakeCallback:
     async def _noop(self, *a, **k):
         pass
 
-    async def answer(self, text=None, **kw):
-        self.answers.append(text)
+    def answer(self, text=None, **kw):
+        async def _do():
+            self.answers.append(text)
+        return _AiogramMethod(_do())
 
 
 def run(coro):
