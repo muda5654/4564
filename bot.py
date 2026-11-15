@@ -2350,8 +2350,17 @@ class Maintenance(BaseMiddleware):
         return await handler(event, data)
 
 
+STALE_CALLBACK = ("query is too old", "query id is invalid")   # на нажатие уже ответили или оно устарело
+
+
 async def on_error(event: ErrorEvent):
-    log.error("Ошибка в обработчике: %s", event.exception, exc_info=event.exception)
+    exc = event.exception
+    if isinstance(exc, TelegramBadRequest) and any(t in str(exc).lower() for t in STALE_CALLBACK):
+        # Действие уже выполнено, не удалось только «подтвердить» нажатие (обычно — когда одновременно запущено
+        # два экземпляра бота). Пугать пользователя тут нечем.
+        log.warning("Нажатие кнопки уже устарело или на него ответил другой экземпляр бота: %s", exc)
+        return True
+    log.error("Ошибка в обработчике: %s", exc, exc_info=exc)
     cb = event.update.callback_query
     if cb:  # чтобы у пользователя не крутились «часики» на кнопке
         try:
